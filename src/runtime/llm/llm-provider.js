@@ -1844,7 +1844,10 @@ CRITICAL RULES:
 
         if (imageParts.length === 0 && audioParts.length === 0) continue;
 
-        if (this.provider === 'anthropic') {
+        // Image block shape must follow the WIRE format, not the tracked provider:
+        // in gateway mode a Claude model still goes through the OpenAI-compatible
+        // chat/completions wrapper, which silently drops Anthropic `image` blocks.
+        if ((this._effectiveLLMProvider || this.provider) === 'anthropic') {
           // Anthropic chat takes images but not raw audio — audio (if any) was
           // already skipped above for this provider.
           messages[i] = {
@@ -1988,7 +1991,10 @@ CRITICAL RULES:
             // Each pending image may carry a `caption` — a text block that
             // must precede it (used to mark annotation overlays so the LLM
             // does not mistake user markup for original design elements).
-            if (this.provider === 'anthropic') {
+            // Image block shape must follow the WIRE format, not the tracked provider:
+            // in gateway mode a Claude model still goes through the OpenAI-compatible
+            // chat/completions wrapper, which silently drops Anthropic `image` blocks.
+            if ((this._effectiveLLMProvider || this.provider) === 'anthropic') {
               messages[lastUserIdx] = {
                 role: 'user',
                 content: [
