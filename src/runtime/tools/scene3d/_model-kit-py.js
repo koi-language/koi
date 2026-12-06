@@ -134,6 +134,222 @@ def cylinder(radius, height, at=(0, 0, 0), mat=None, sides=24, radius_top=None, 
     return _obj(_kname(name, "cyl"), bm, mat, _frame(at, 0) @ Matrix.Translation(Vector((0, 0, float(height) / 2))))
 
 
+def _strips(rows, n, caps=True):
+    faces = [(r * n + j, r * n + (j + 1) % n, (r + 1) * n + (j + 1) % n, (r + 1) * n + j)
+             for r in range(rows - 1) for j in range(n)]
+    if caps:
+        faces += [tuple(reversed(range(n))), tuple(range((rows - 1) * n, rows * n))]
+    return faces
+
+
+def _mesh_obj(name, verts, faces, mat, M):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in verts], [], faces)
+    me.validate()
+    # Every face OUTWARD, whatever order its corners were listed in (a face
+    # turned inward renders dark and lies on its neighbour's plane).
+    bm = _bm.new()
+    bm.from_mesh(me)
+    _bm.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.to_mesh(me)
+    bm.free()
+    for p_ in me.polygons:
+        p_.use_smooth = True
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    me.materials.append(_mat(mat))
+    ob.matrix_world = M
+    return ob
+
+
+def lathe(profile, at=(0, 0, 0), mat=None, sides=24, name=None):
+    """A TURNED piece, standing on 'at': 'profile' = [(radius, z), ...] from
+    the bottom up (z from 0), revolved round the vertical axis. A baluster,
+    a newel post and its finial, a turned table leg, a column, a vase, a lamp
+    foot, a bottle: one line each."""
+    pts = [(max(0.0, float(r)), float(z)) for r, z in profile]
+    n = int(sides)
+    verts = [(r * math.cos(i * math.tau / n), r * math.sin(i * math.tau / n), z) for r, z in pts for i in range(n)]
+    return _mesh_obj(_kname(name, "lathe"), verts, _strips(len(pts), n), mat, _frame(at, 0))
+
+
+def sweep(path, radius=0.03, radii=None, mat=None, sides=12, caps=True, name=None):
+    """A TUBE along 'path' = [(x, y, z), ...] (world points): a handrail, a
+    pipe, a cable, a curved rail. 'radii' (one per point) varies its
+    thickness, else 'radius'."""
+    P = [Vector(tuple(float(c) for c in p_)) for p_ in path]
+    R = [float(r) for r in radii] if radii else [float(radius)] * len(P)
+    n = int(sides)
+    verts, normal = [], None
+    for i, p_ in enumerate(P):
+        t = P[min(i + 1, len(P) - 1)] - P[max(0, i - 1)]
+        if t.length < 1e-7:
+            t = P[i] - P[i - 1]
+        t.normalize()
+        if normal is not None:
+            normal = normal - t * normal.dot(t)
+        if normal is None or normal.length < 1e-7:
+            axis = min((Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))), key=lambda a: abs(a.dot(t)))
+            normal = t.cross(axis)
+        normal.normalize()
+        b = t.cross(normal).normalized()
+        for j in range(n):
+            a = j * math.tau / n
+            verts.append(tuple(p_ + R[i] * (normal * math.cos(a) + b * math.sin(a))))
+    return _mesh_obj(_kname(name, "sweep"), verts, _strips(len(P), n, caps), mat, Matrix.Identity(4))
+
+
+def beam(a, b, radius=0.05, mat=None, sides=12, square=False, name=None):
+    """A straight piece between two world points 'a' and 'b': a pole, a
+    strut, a diagonal rail, a rafter (square=True: a square section)."""
+    return sweep([a, b], radius=radius, mat=mat, sides=4 if square else sides, name=_kname(name, "beam"))
+
+
+def _arch_curve(width, height, shape, rise, n):
+    """Intrados points (x, z) from the left springing to the right one."""
+    r_in = float(width) / 2.0
+    rise = float(rise) if rise else r_in
+    spring = max(0.0, float(height) - rise)
+    pts = []
+    for i in range(n + 1):
+        a = math.pi * (1 - i / n)            # pi .. 0, left to right
+        if shape == "pointed":
+            # Gothic (equilateral): each half an arc of radius 'width' centred
+            # on the opposite springing, scaled to the given rise.
+            W2 = 2 * r_in
+            if i <= n / 2:
+                ang = math.pi - (math.pi / 3) * (i / (n / 2))
+                x, z0 = r_in + W2 * math.cos(ang), W2 * math.sin(ang)
+            else:
+                ang = (math.pi / 3) * ((n - i) / (n / 2))
+                x, z0 = -r_in + W2 * math.cos(ang), W2 * math.sin(ang)
+            pts.append((x, spring + z0 * (rise / (W2 * math.sin(math.pi / 3)))))
+            continue
+        x = r_in * math.cos(a)
+        if shape == "segmental":
+            # A circle segment through the springings with the given rise.
+            R = (r_in ** 2 + rise ** 2) / (2 * rise)
+            z = spring + math.sqrt(max(0.0, R * R - x * x)) - (R - rise)
+        else:
+            # semicircle (rise = width/2) or basket-handle / elliptical (any rise)
+            z = spring + rise * math.sin(a)
+        pts.append((x, z))
+    return pts
+
+
+def arch_ring(width, height, at=(0, 0, 0), rot=0, ring=0.35, depth=0.6, blocks=19, gap=0.012,
+              piers=True, course=0.3, shape="semicircle", rise=None, intrados=None, mat="#9a5a3a", name=None):
+    """A MASONRY ARCH as the photo shows it: a ring of voussoirs (wedge
+    blocks following the curve) on two piers of stacked blocks, standing on
+    'at' (bottom centre), its face toward +y. 'width' = the clear opening,
+    'height' = the opening's crown from the floor, 'ring' = how thick the
+    brick band reads, 'depth' = through the wall, 'blocks' = voussoirs,
+    'course' = block height in the piers (0 = one solid pier).
+    The CURVE: 'shape' = "semicircle" | "segmental" (flatter, 'rise' < width/2)
+    | "basket" (elliptical / basket-handle, any 'rise') | "pointed" (gothic);
+    or 'intrados' = [[x, z], ...] the inner edge itself from the left
+    springing to the right (the tool traces it from the photo)."""
+    d2 = float(depth) / 2.0
+    g = float(gap)
+    n = max(3, int(blocks))
+    if intrados and len(intrados) >= 3:
+        P = [(float(x), float(z)) for x, z in intrados]
+    else:
+        P = _arch_curve(width, height, str(shape or "semicircle"), rise, n)
+    # Resample the curve to n blocks of equal length.
+    seg = [math.hypot(P[k + 1][0] - P[k][0], P[k + 1][1] - P[k][1]) for k in range(len(P) - 1)]
+    tot = sum(seg) or 1.0
+
+    def at_len(L):
+        acc = 0.0
+        for k, sl in enumerate(seg):
+            if acc + sl >= L or k == len(seg) - 1:
+                f = 0.0 if sl < 1e-9 else (L - acc) / sl
+                return (P[k][0] + (P[k + 1][0] - P[k][0]) * f, P[k][1] + (P[k + 1][1] - P[k][1]) * f)
+            acc += sl
+        return P[-1]
+    Q = [at_len(tot * i / n) for i in range(n + 1)]
+    cx = sum(q[0] for q in Q) / len(Q)
+    low = min(q[1] for q in Q)
+
+    def outward(i):
+        a_ = Q[max(0, i - 1)]
+        b_ = Q[min(len(Q) - 1, i + 1)]
+        tx, tz = b_[0] - a_[0], b_[1] - a_[1]
+        L = math.hypot(tx, tz) or 1.0
+        nx, nz = -tz / L, tx / L
+        # away from the opening (up / out)
+        if nx * (Q[i][0] - cx) + nz * (Q[i][1] - low + 1e-3) < 0:
+            nx, nz = -nx, -nz
+        return nx, nz
+    verts, faces = [], []
+
+    def quad_block(pts2d):
+        b = len(verts)
+        for (x, z) in pts2d:
+            verts.append((x, -d2, z))
+        for (x, z) in pts2d:
+            verts.append((x, d2, z))
+        faces.extend([(b + 3, b + 2, b + 1, b + 0), (b + 4, b + 5, b + 6, b + 7),
+                      (b + 0, b + 1, b + 5, b + 4), (b + 1, b + 2, b + 6, b + 5),
+                      (b + 2, b + 3, b + 7, b + 6), (b + 3, b + 0, b + 4, b + 7)])
+    R_ = float(ring)
+    for i in range(n):
+        p0, p1 = Q[i], Q[i + 1]
+        n0, n1 = outward(i), outward(i + 1)
+        # a small gap between voussoirs along the curve
+        t0x, t0z = p1[0] - p0[0], p1[1] - p0[1]
+        L = math.hypot(t0x, t0z) or 1.0
+        ex, ez = t0x / L * g / 2, t0z / L * g / 2
+        a0 = (p0[0] + (ex if i else 0), p0[1] + (ez if i else 0))
+        a1 = (p1[0] - (ex if i < n - 1 else 0), p1[1] - (ez if i < n - 1 else 0))
+        quad_block([a0, (a0[0] + n0[0] * R_, a0[1] + n0[1] * R_), (a1[0] + n1[0] * R_, a1[1] + n1[1] * R_), a1])
+    if piers:
+        for q, side in ((Q[0], -1), (Q[-1], 1)):
+            spring = max(0.0, q[1])
+            if spring < 0.01:
+                continue
+            x0_, x1_ = q[0], q[0] + side * R_
+            lo_x, hi_x = min(x0_, x1_), max(x0_, x1_)
+            rows = max(1, int(round(spring / float(course)))) if course and float(course) > 0 else 1
+            h = spring / rows
+            for k in range(rows):
+                z0 = k * h + (g if k else 0.0)
+                z1 = (k + 1) * h - (g if k < rows - 1 else 0.0)
+                quad_block([(lo_x, z0), (hi_x, z0), (hi_x, z1), (lo_x, z1)])
+    ob = _mesh_obj(_kname(name, "arch"), verts, faces, mat, _frame(at, rot))
+    for p_ in ob.data.polygons:
+        p_.use_smooth = False
+    return ob
+
+
+def repeat(fn, count, step=(0, 0, 0), turn=0, at=(0, 0, 0), rot=0, name=None, **kw):
+    """'count' copies of a kit piece: copy i at at + i*step, turned i*turn
+    degrees (a row of beams, balusters along a stair, chairs round a table).
+    'fn' = the piece function, kw = its own parameters."""
+    out = Parts()
+    base = _kname(name, getattr(fn, "__name__", "piece"))
+    for i in range(int(count)):
+        p_ = [float(at[k]) + i * float(step[k]) for k in range(3)]
+        args = dict(kw)
+        if fn not in (light, lamp):
+            args["at"] = tuple(p_)
+        else:
+            args = dict(kw)
+        try:
+            import inspect as _ins
+            if "rot" in _ins.signature(fn).parameters:
+                args["rot"] = float(rot) + i * float(turn)
+        except (TypeError, ValueError):
+            pass
+        if fn in (light, lamp):
+            o = fn(tuple(p_), name="%s_%d" % (base, i), **args)
+        else:
+            o = fn(name="%s_%d" % (base, i), **args)
+        out.append(o)
+    return out
+
+
 def sphere(radius, at=(0, 0, 0), mat=None, name=None):
     """A sphere centred ON 'at' (not standing on it)."""
     bm = _bm.new()
@@ -146,10 +362,45 @@ def extrude(profile, depth, at=(0, 0, 0), rot=0, mat=None, name=None):
     return _obj(_kname(name, "shape"), _prism_bm(profile, depth), mat, _frame(at, rot))
 
 
-def lamp(at, color="#ffb35a", radius=0.07, strength=8.0, name=None):
-    """A glowing bulb / flame / lantern glass centred on 'at' (an emitter)."""
+def light(at, kind="point", color="#ffd2a0", power=60.0, radius=0.05, target=None, cone=60.0, name=None, type=None):
+    """A REAL light of the set, as the photo shows it (it travels with the
+    model into every previz scene): kind "point" (a candle, a bulb, an oil
+    lamp: power ~15-40 W a candle, 60-150 W a bulb), "spot" (a light that
+    points: 'target' = where it points, 'cone' = degrees) or "sun" (the
+    daylight through a window or of an exterior: power 2-6, 'target' = where
+    it shines towards). 'color' = the light's colour as the photo shows it
+    (warm flame #ffb060, cold daylight #dfe8ff). Never as decoration: only
+    the lights the photo has."""
+    import bpy as _bpy
+    if type:  # "type=" reads naturally too
+        kind = type
+    k = {"point": "POINT", "spot": "SPOT", "sun": "SUN"}.get(str(kind).lower(), "POINT")
+    nm = _kname(name, "light_" + k.lower())
+    ld = _bpy.data.lights.new(nm, k)
+    ld.color = hex_rgba(color)[:3]
+    ld.energy = float(power)
+    if k != "SUN":
+        ld.shadow_soft_size = float(radius)
+    if k == "SPOT":
+        ld.spot_size = math.radians(max(1.0, min(179.0, float(cone))))
+        ld.spot_blend = 0.35
+    ob = _bpy.data.objects.new(nm, ld)
+    _bpy.context.scene.collection.objects.link(ob)
+    ob.location = Vector((float(at[0]), float(at[1]), float(at[2])))
+    if target is not None and k != "POINT":
+        ob.rotation_euler = (Vector(target) - ob.location).to_track_quat("-Z", "Y").to_euler()
+    return ob
+
+
+def lamp(at, color="#ffb35a", radius=0.07, strength=8.0, name=None, light_power=None):
+    """A glowing bulb / flame / lantern glass centred on 'at' (an emitter).
+    'light_power' (W): it also LIGHTS the set round it, as in the photo (a
+    candle ~20, a lantern ~40, a bulb ~80)."""
     m = pbr(_kname(None, "lamp_glow"), color, rough=0.4, emission=color, emission_strength=strength)
-    return sphere(radius, at=at, mat=m, name=_kname(name, "lamp"))
+    ob = sphere(radius, at=at, mat=m, name=_kname(name, "lamp"))
+    if light_power:
+        light((at[0], at[1], at[2]), "point", color, float(light_power), radius=max(0.02, float(radius)))
+    return ob
 
 
 def _wall_local(length, height, thickness, mat, M, openings, base):
@@ -295,8 +546,11 @@ def _window_local(w, h, M, frame_mat="#3b2a1e", glass="#1d2328", bars=0, bar_mat
     return out
 
 
-def window(width, height, at=(0, 0, 0), rot=0, frame_mat="#3b2a1e", glass="#1d2328", bars=0, panes=1, depth=0.08, name=None):
-    """A window filling an opening: frame, glass, optional bars (outside, +y). 'at' = the bottom centre (the sill)."""
+def window(width, height, at=(0, 0, 0), rot=0, frame_mat="#3b2a1e", glass="#1d2328", bars=0, panes=1, depth=0.08, sill=None, name=None):
+    """A window filling an opening: frame, glass, optional bars (outside, +y). 'at' = the bottom centre (the sill);
+    sill = the sill's height above the floor (sets at's z)."""
+    if sill is not None:
+        at = (float(at[0]), float(at[1]), float(sill))
     return _window_local(width, height, _frame(at, rot), frame_mat=frame_mat, glass=glass, bars=bars, panes=panes,
                          depth=depth, name=_kname(name, "win"))
 
@@ -434,7 +688,7 @@ def house(width, depth, height, at=(0, 0, 0), rot=0, thickness=0.45, walls="#b59
 
 
 def stairs(width, height, run, at=(0, 0, 0), rot=0, steps=None, mat="#5a3d2b", railing=None, rail_mat="#3e2a1d",
-           balusters=True, rail_height=0.9, name=None):
+           balusters=True, rail_height=0.9, open=None, name=None):
     """A straight solid stair climbing towards +y: the first riser at y 0,
     the top at (y run, z height). railing = "left", "right" or "both":
     posts, a sloped handrail and balusters. Returns Parts with .steps, .railing."""
@@ -445,8 +699,24 @@ def stairs(width, height, run, at=(0, 0, 0), rot=0, steps=None, mat="#5a3d2b", r
     rise, dep = Hh / n, R / n
     out = Parts()
     out.steps = Parts()
-    for i in range(n):
-        out.steps.append(_cube("%s_s%d" % (base, i), (W, dep, rise * (i + 1)), (0, dep * (i + 0.5), rise * (i + 1) / 2), mat, M))
+    # OPEN (a flight that starts above the floor, off a landing): treads on a
+    # sloped stringer, room underneath (a barrel under the second flight) —
+    # a solid stepped block hanging in the air read as no stair at all.
+    a_ = list(at) + [0, 0, 0]
+    if open is None:
+        open = float(a_[2]) > 0.05
+    if open:
+        th = min(rise, 0.07)
+        for i in range(n):
+            out.steps.append(_cube("%s_s%d" % (base, i), (W, dep, th), (0, dep * (i + 0.5), rise * (i + 1) - th / 2), mat, M))
+            out.steps.append(_cube("%s_r%d" % (base, i), (W, 0.025, rise), (0, dep * i + 0.0125, rise * i + rise / 2), mat, M))
+        ang_ = math.atan2(Hh, R)
+        ln_ = math.hypot(Hh, R)
+        out.steps.append(_cube("%s_stringer" % base, (W, ln_, 0.12), (0, R / 2, Hh / 2 - 0.06 / math.cos(ang_)), mat, M,
+                               local=Matrix.Rotation(ang_, 4, "X")))
+    else:
+        for i in range(n):
+            out.steps.append(_cube("%s_s%d" % (base, i), (W, dep, rise * (i + 1)), (0, dep * (i + 0.5), rise * (i + 1) / 2), mat, M))
     out.extend(out.steps)
     out.railing = Parts()
     sides = {"left": [-1], "right": [1], "both": [-1, 1]}.get(railing or "", [])
@@ -657,6 +927,61 @@ def place_model(model_id, at=(0, 0, 0), rot=0, fit=None, scale=None, name=None):
     return Parts([o for o in new if o.type == "MESH"])
 
 
+def asset(file=None, at=(0, 0, 0), rot=0, size=None, height=None, id=None, query=None, name=None):
+    """A ready-made model from the asset library (Poly Haven, CC0, real
+    scale, textured): the tool picks it from 'query' (what it is) or 'id'
+    and downloads it ('file'). Its bottom centre onto 'at', turned by 'rot'
+    (its front faces -y as modeled, like the kit's pieces). size=(w, d, h):
+    scaled UNIFORMLY to sit in that block (never stretched); height= a plain
+    uniform scale to that height; neither = its real size. Keeps its own
+    textures (the photo dressing leaves it alone)."""
+    import os as _os
+    if not file or not _os.path.exists(str(file)):
+        raise ValueError("asset %r: not downloaded (no file)" % (id or query or name))
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=str(file))
+    new = [o for o in bpy.data.objects if o not in before]
+    # A library file may carry its own lights / cameras: the set has its own.
+    for o in [o for o in new if o.type in ("LIGHT", "CAMERA")]:
+        bpy.data.objects.remove(o, do_unlink=True)
+    new = [o for o in bpy.data.objects if o not in before]
+    roots = [o for o in new if o.parent is None or o.parent not in new]
+    bpy.context.view_layer.update()
+    mn = Vector((1e9, 1e9, 1e9))
+    mx = Vector((-1e9, -1e9, -1e9))
+    for o in new:
+        if o.type != "MESH":
+            continue
+        for c in o.bound_box:
+            w = o.matrix_world @ Vector(c)
+            mn = Vector((min(mn.x, w.x), min(mn.y, w.y), min(mn.z, w.z)))
+            mx = Vector((max(mx.x, w.x), max(mx.y, w.y), max(mx.z, w.z)))
+    dim = mx - mn
+    k = 1.0
+    if size:
+        fw, fd, fh = [float(v) for v in size]
+        ratios = [fw / max(dim.x, 1e-4), fd / max(dim.y, 1e-4), fh / max(dim.z, 1e-4)]
+        k = sorted(ratios)[1]
+    elif height:
+        k = float(height) / max(dim.z, 1e-4)
+    base = Vector(((mn.x + mx.x) / 2, (mn.y + mx.y) / 2, mn.z))
+    # glTF models face +Z, which Blender's import turns to -y: turned half a
+    # round so the asset's FRONT faces +y like every kit piece (faces= and
+    # rot= then mean the same for both; a library chair sat back to front).
+    M = _frame(at, rot) @ Matrix.Rotation(math.pi, 4, "Z") @ Matrix.Scale(k, 4) @ Matrix.Translation(-base)
+    for o in roots:
+        o.matrix_world = M @ o.matrix_world
+    nm = _kname(name, "asset")
+    i = 0
+    for o in new:
+        o["piece"] = "asset:%s" % (id or "")
+        if o.type == "MESH":
+            o.name = "%s_%d" % (nm, i)
+            i += 1
+    bpy.context.view_layer.update()
+    return Parts([o for o in new if o.type == "MESH"])
+
+
 def _kinded(fn, kinds):
     """fn with its material params given a texture kind when the script
     passes a plain colour or a material without one (a table is wood, a
@@ -681,6 +1006,7 @@ def _kinded(fn, kinds):
         return fn(*ba.args, **ba.kwargs)
     wrapped.__doc__ = fn.__doc__
     wrapped.__name__ = fn.__name__
+    wrapped.__wrapped__ = fn   # its real parameters (inspect.signature follows it)
     return wrapped
 
 
@@ -691,16 +1017,47 @@ _KINDS = {
     "hip_roof": {"mat": "roof_tiles"}, "stairs": {"mat": "wood", "rail_mat": "wood"},
     "table": {"mat": "wood"}, "chair": {"mat": "wood"}, "bench": {"mat": "wood"},
     "barrel": {"mat": "planks", "hoop_mat": "metal"}, "ground": {"mat": "earth"}, "road": {"mat": "cobble"},
-    "stone_cross": {"mat": "stone"}, "tree": {"trunk_mat": "wood", "leaf_mat": "leaves"},
+    "stone_cross": {"mat": "stone"}, "arch_ring": {"mat": "brick"}, "tree": {"trunk_mat": "wood", "leaf_mat": "leaves"},
 }
 for _k, _v in _KINDS.items():
     globals()[_k] = _kinded(globals()[_k], _v)
 
+KIT_WARN = []
+
+
+def _tolerant(fn):
+    """A kit call with a parameter the piece does not take (window(sill=1))
+    builds anyway, without it, and says so (KIT_WARN, in the response): one
+    wrong word cost a whole failed build and a round of the author."""
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+    except Exception:
+        return fn
+    if any(p_.kind == p_.VAR_KEYWORD for p_ in sig.parameters.values()):
+        return fn
+    known = set(sig.parameters)
+
+    def tol(*a, **kw):
+        bad = [k for k in kw if k not in known]
+        if bad:
+            for k in bad:
+                kw.pop(k)
+            msg = "%s(): %s not one of its parameters, IGNORED (it takes: %s)" % (
+                fn.__name__, ", ".join(repr(k) for k in bad), ", ".join(sig.parameters))
+            if msg not in KIT_WARN:
+                KIT_WARN.append(msg)
+        return fn(*a, **kw)
+    tol.__doc__ = fn.__doc__
+    tol.__name__ = fn.__name__
+    return tol
+
 KIT = {
     "place_model": place_model,
-    "Parts": Parts, "box": box, "cylinder": cylinder, "sphere": sphere, "extrude": extrude, "lamp": lamp,
+    "Parts": Parts, "box": box, "cylinder": cylinder, "sphere": sphere, "extrude": extrude, "lamp": lamp, "light": light, "lathe": lathe, "sweep": sweep, "beam": beam, "repeat": repeat, "arch_ring": arch_ring,
     "wall": wall, "door": door, "window": window, "room": room, "house": house, "gable_roof": gable_roof,
     "hip_roof": hip_roof, "stairs": stairs, "table": table, "chair": chair, "bench": bench, "barrel": barrel,
-    "ground": ground, "road": road, "disc": disc, "stone_cross": stone_cross, "tree": tree,
+    "ground": ground, "road": road, "disc": disc, "stone_cross": stone_cross, "tree": tree, "asset": asset,
 }
+KIT = {k: (v if k == "Parts" else _tolerant(v)) for k, v in KIT.items()}
 `;

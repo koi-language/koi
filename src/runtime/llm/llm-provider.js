@@ -1844,32 +1844,22 @@ CRITICAL RULES:
 
         if (imageParts.length === 0 && audioParts.length === 0) continue;
 
-        if (this.provider === 'anthropic') {
-          // Anthropic chat takes images but not raw audio — audio (if any) was
-          // already skipped above for this provider.
-          messages[i] = {
-            role: msg.role,
-            content: [
-              ...imageParts.map(p => ({
-                type: 'image', source: { type: 'base64', media_type: p.mime, data: p.b64 }
-              })),
-              { type: 'text', text: textContent }
-            ]
-          };
-        } else {
-          messages[i] = {
-            role: msg.role,
-            content: [
-              { type: 'text', text: textContent },
-              ...imageParts.map(p => ({
-                type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.b64}` }
-              })),
-              ...audioParts.map(a => ({
-                type: 'input_audio', input_audio: { data: a.data, format: a.format }
-              })),
-            ]
-          };
-        }
+        // One wire format, whatever the model: every call leaves through the Koi API gateway, which is
+        // OpenAI-compatible and translates for each provider itself. Choosing Anthropic's native
+        // `{type:'image'}` because the MODEL was Claude sent a block the gateway's chat endpoint drops,
+        // and the model never saw the image.
+        messages[i] = {
+          role: msg.role,
+          content: [
+            { type: 'text', text: textContent },
+            ...imageParts.map(p => ({
+              type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.b64}` }
+            })),
+            ...audioParts.map(a => ({
+              type: 'input_audio', input_audio: { data: a.data, format: a.format }
+            })),
+          ]
+        };
         if (imageParts.length > 0) {
           _debugAttachPaths.push(...imageParts.map(p => p.path));
           // Record for delegate propagation. Shape matches `_pendingMcpImages`
@@ -1988,20 +1978,9 @@ CRITICAL RULES:
             // Each pending image may carry a `caption` — a text block that
             // must precede it (used to mark annotation overlays so the LLM
             // does not mistake user markup for original design elements).
-            if (this.provider === 'anthropic') {
-              messages[lastUserIdx] = {
-                role: 'user',
-                content: [
-                  ..._visualImages.flatMap(p => {
-                    const blocks = [];
-                    if (p.caption) blocks.push({ type: 'text', text: p.caption });
-                    blocks.push({ type: 'image', source: { type: 'base64', media_type: p.mimeType, data: p.data } });
-                    return blocks;
-                  }),
-                  { type: 'text', text: textContent },
-                ]
-              };
-            } else {
+            // Always the gateway's OpenAI-compatible format, whatever the model (see the user-image
+            // block above): a provider-native block is dropped by the gateway's chat endpoint.
+            {
               messages[lastUserIdx] = {
                 role: 'user',
                 content: [

@@ -400,8 +400,11 @@ def import_model(ref, name, parent=None):
         return None
     new = [o for o in bpy.data.objects if o not in before]
     holder = empty(name, (0, 0, 0), parent)
+    # A model's own LIGHTS stay: they are the photo's light (its candles, its
+    # lamps, its window daylight), modeled with it so the previz is lit like
+    # the photo. Cameras never come in.
     for o in new:
-        if o.type in ("CAMERA", "LIGHT"):
+        if o.type == "CAMERA":
             bpy.data.objects.remove(o, do_unlink=True)
     new = [o for o in bpy.data.objects if o not in before and o is not holder]
     for o in new:
@@ -3014,22 +3017,62 @@ if args.live:
                 under = under or m[2] < lo.z
         return on_top, under
 
+    def _slabs():
+        """The wall / facade slabs of the set, as they really stand (cached):
+        (object, centre, horizontal normal). Judged in the slab's OWN axes, not
+        its world box: a wall of a room squared to the photo at 10 degrees has
+        a world box over a metre thick and would not read as a wall at all."""
+        if "slabs" in LIVE:
+            return LIVE["slabs"]
+        out = []
+        for ob, lo, hi in _stage_boxes():
+            m3 = ob.matrix_world.to_3x3()
+            bb = [Vector(c_) for c_ in ob.bound_box]
+            ax = []
+            for i in range(3):
+                ext = (max(v[i] for v in bb) - min(v[i] for v in bb))
+                w = m3 @ Vector([1.0 if j == i else 0.0 for j in range(3)])
+                ax.append((ext * w.length, w.normalized() if w.length > 1e-9 else Vector((0, 0, 1))))
+            up = [a for a in ax if abs(a[1].z) >= 0.9]
+            flat = [a for a in ax if abs(a[1].z) < 0.3]
+            if len(up) != 1 or len(flat) != 2:
+                continue
+            thin, longa = sorted(flat, key=lambda a: a[0])
+            if up[0][0] >= 2.2 and thin[0] <= 1.2 and longa[0] >= 3.0:
+                n = Vector((thin[1].x, thin[1].y, 0.0)).normalized()
+                c = ob.matrix_world @ (sum(bb, Vector()) / 8.0)
+                out.append((ob, c, n))
+        LIVE["slabs"] = out
+        return out
+
     def _view_inside(pos):
         """Is the stage view inside the set's walls? The box the wall slabs
-        enclose (procedural or modeled), below their top."""
+        enclose (procedural or modeled), below their top — in the walls' own
+        frame, so a room turned off the axes still holds its view."""
         if "walls_box" not in LIVE:
             box = None
-            for _ob, lo, hi in _stage_boxes():
-                d = hi - lo
-                if d.z >= 2.2 and ((d.x <= 1.2 and d.y >= 3.0) or (d.y <= 1.2 and d.x >= 3.0)):
-                    box = (lo.copy(), hi.copy()) if box is None else (
-                        Vector((min(box[0].x, lo.x), min(box[0].y, lo.y), min(box[0].z, lo.z))),
-                        Vector((max(box[1].x, hi.x), max(box[1].y, hi.y), max(box[1].z, hi.z))))
+            sl = _slabs()
+            if sl:
+                # The frame: the normal of the longest-standing slab.
+                n0 = sl[0][2]
+                e1, e2 = Vector((n0.x, n0.y, 0.0)), Vector((-n0.y, n0.x, 0.0))
+                for ob, _c, _n in sl:
+                    m = ob.matrix_world
+                    for c_ in ob.bound_box:
+                        p = m @ Vector(c_)
+                        q = Vector((p.dot(e1), p.dot(e2), p.z))
+                        box = (q.copy(), q.copy()) if box is None else (
+                            Vector((min(box[0].x, q.x), min(box[0].y, q.y), min(box[0].z, q.z))),
+                            Vector((max(box[1].x, q.x), max(box[1].y, q.y), max(box[1].z, q.z))))
+                box = (box[0], box[1], e1, e2)
             if box is None and set_kind == "room":
-                box = (Vector((-W / 2, -D / 2, 0.0)), Vector((W / 2, D / 2, H)))
+                box = (Vector((-W / 2, -D / 2, 0.0)), Vector((W / 2, D / 2, H)), Vector((1, 0, 0)), Vector((0, 1, 0)))
             LIVE["walls_box"] = box
         box = LIVE["walls_box"]
-        return box is not None and box[0].x < pos.x < box[1].x and box[0].y < pos.y < box[1].y and pos.z < box[1].z
+        if box is None:
+            return False
+        u, v = pos.dot(box[2]), pos.dot(box[3])
+        return box[0].x < u < box[1].x and box[0].y < v < box[1].y and pos.z < box[1].z
 
     def _stage_cutaway(on):
         """Dollhouse cut: hide the walls between the stage camera and the set
@@ -3046,14 +3089,13 @@ if args.live:
             return
         if on and LIVE["stage_view"]:
             pos, tgt = LIVE["stage_view"]["pos"], LIVE["stage_view"]["tgt"]
+            slab_ = {ob.name: (c, n) for ob, c, n in _slabs()}
             for ob, lo, hi in _stage_boxes():
                 d = hi - lo
-                c = (lo + hi) / 2
-                thin_x, thin_y = d.x <= 1.2 and d.y >= 3.0, d.y <= 1.2 and d.x >= 3.0
-                if d.z >= 2.2 and (thin_x or thin_y):  # a wall / facade slab
-                    if thin_x and (pos.x - c.x) * (c.x - tgt.x) > 0 and abs(pos.x - tgt.x) > 0.5:
-                        want.add(ob.name)
-                    if thin_y and (pos.y - c.y) * (c.y - tgt.y) > 0 and abs(pos.y - tgt.y) > 0.5:
+                if ob.name in slab_:  # a wall / facade slab: between the view and its target?
+                    c, n = slab_[ob.name]
+                    sp, st = (pos - c).dot(n), (tgt - c).dot(n)
+                    if sp * st < 0 and abs(sp - st) > 0.5:
                         want.add(ob.name)
                 elif lo.z >= 2.0 and d.z <= 0.6 and max(d.x, d.y) >= 1.5 and pos.z > hi.z:  # a roof
                     on_top, under = _cast_relation(lo, hi)

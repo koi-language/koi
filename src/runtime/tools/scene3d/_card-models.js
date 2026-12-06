@@ -169,7 +169,10 @@ function _syncPhotoShots(scene) {
     const size = _imageSize(_absImage(r.image));
     if (!sized && size) sized = size;
     const c = r.camera;
-    const want = { position: c.position.slice(0, 3), target: c.target.slice(0, 3), lens: Math.round((Number(c.lens) || 35) * _lensFactor(size) * 1000) / 1000 };
+    // The model was exported at real size (exportScale): its photo camera with it.
+    const k = Number(model?.exportScale) || 1;
+    const sc = (p) => p.slice(0, 3).map((v) => Math.round(Number(v) * k * 1000) / 1000);
+    const want = { position: sc(c.position), target: sc(c.target), lens: Math.round((Number(c.lens) || 35) * _lensFactor(size) * 1000) / 1000 };
     const id = `photo-${i}`;
     let sh = shots.find((x) => x?.id === id);
     if (!sh) {
