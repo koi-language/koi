@@ -7,3 +7,5 @@
 .koi/
 .koi-config.json
 koi.log
+tests/koi-features/.build
+tests/syntax/.build
