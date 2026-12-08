@@ -52,6 +52,9 @@ ap.add_argument("--checklist", default=None)
 ap.add_argument("--models-dir", default=None)
 ap.add_argument("--no-dress", action="store_true")
 ap.add_argument("--clay", action="store_true")
+# SIMPLE (the 9/11/2026 method): the agent's script and camera as written,
+# flat pbr colours; no auto fitting, settling, camera solving or textures.
+ap.add_argument("--simple", action="store_true")
 ap.add_argument("--fixes", default=None)
 ap.add_argument("--autofit", action="store_true")
 ap.add_argument("--autolook", action="store_true")
@@ -589,66 +592,60 @@ def assign(obj, mat):
 
 
 def photo_sky(ref=0, clear=0.35, radius=None):
-    """The photo's SKY round the whole set, as its background: a big dome
-    centred on the photo camera that shows the photo's own sky (clouds,
-    light, colour) in every direction, lit by itself. From the photo camera
-    it matches the photo; turning round, the same sky continues (mirrored)
-    instead of black. clear = the photo's lowest line (0..1, y DOWN) that is
-    clean sky across the whole width (above roofs, trees, hills); below it
-    the dome repeats that line down to the horizon. Only for a photo that
-    shows sky (an exterior); never inside a room. Call it once."""
+    """A SKY like the photo's round the whole set (user, 08/12/2026: "a
+    similar sky, not the image": the mirrored photo showed its trees and
+    buildings upside down). Measures two colours on the photo, the top of
+    the sky and the sky just above the horizon (above clear, the photo's
+    lowest line that is clean sky across the whole width, 0..1, y DOWN), and
+    paints a smooth generated gradient between them on a big dome lit by
+    itself. No photo pixels. Only for a photo that shows sky (an exterior);
+    never inside a room. Call it once."""
     import numpy as np
     if not REF_CAMS:
         return None
     rc = REF_CAMS[ref]
     cam = rc["obj"]
-    w_, h_ = rc["w"], rc["h"]
-    cd = cam.data
-    if w_ >= h_:
-        fov_h = 2 * math.atan(18.0 / cd.lens)
-        fov_v = 2 * math.atan(math.tan(fov_h / 2) * h_ / w_)
-    else:
-        fov_v = 2 * math.atan(18.0 / cd.lens)
-        fov_h = 2 * math.atan(math.tan(fov_v / 2) * w_ / h_)
-    fwd = (cam.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized()
-    yaw0 = math.atan2(fwd.y, fwd.x)
-    pitch0 = math.asin(max(-1.0, min(1.0, fwd.z)))
-    # 360 degrees = an even number of photo widths: the mirrored sky closes
-    # round with no seam.
-    n_ = max(2, int(round(2 * math.pi / fov_h / 2)) * 2)
-    unit = 2 * math.pi / n_
-    v_clear = 1.0 - max(0.0, min(0.95, float(clear)))
-    R = float(radius or 300.0)
-    # The sky part of the photo, small: it is only a background.
     src = rc["image"]
-    img = src.copy()
-    k_ = min(1.0, 2048 / max(w_, h_))
-    if k_ < 1.0:
-        img.scale(max(8, int(w_ * k_)), max(8, int(h_ * k_)))
-    img.name = "sky_photo"
-    img.pack()
+    w_, h_ = int(src.size[0]), int(src.size[1])
+    px = np.array(src.pixels[:], dtype=np.float32).reshape(h_, w_, 4)[:, :, :3]
+
+    def band(y0, y1, x0=0.3, x1=0.7):
+        # y DOWN fractions -> Blender rows (bottom-up); the middle of the
+        # width, where the sky is (the sides are mostly facades and trees).
+        r0 = int((1.0 - max(y0, y1)) * h_)
+        r1 = max(r0 + 1, int((1.0 - min(y0, y1)) * h_))
+        c0, c1 = int(x0 * w_), max(int(x0 * w_) + 1, int(x1 * w_))
+        return np.median(px[max(0, r0):min(h_, r1), c0:c1].reshape(-1, 3), axis=0)
+
+    c_ = max(0.06, min(0.95, float(clear)))
+    zenith = band(0.0, min(0.06, c_ * 0.5))
+    # The horizon: the same sky, lighter and hazier (as real skies are).
+    lum = float(zenith @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32))
+    haze = np.array([lum, lum, lum * 1.03], dtype=np.float32) * 1.6 + 0.04
+    horizon = np.clip(zenith * 0.6 + haze * 0.4, 0.0, 1.0)
+    print("[model3d] sky colours zenith", [round(float(x), 3) for x in zenith], "horizon", [round(float(x), 3) for x in horizon])
+    R = float(radius or 300.0)
+    # The gradient, generated: horizon colour at the horizon (and below),
+    # easing into the zenith colour overhead.
+    gh = 256
+    grad = bpy.data.images.new("sky_gradient", width=2, height=gh, alpha=False)
+    buf = np.zeros((gh, 2, 4), dtype=np.float32)
+    for i in range(gh):
+        t = (i / (gh - 1)) ** 0.6
+        buf[i, :, :3] = horizon * (1 - t) + zenith * t
+        buf[i, :, 3] = 1.0
+    grad.pixels[:] = buf.reshape(-1).tolist()
+    grad.pack()
+    img = grad
     bm = bmesh.new()
-    bmesh.ops.create_uvsphere(bm, u_segments=96, v_segments=48, radius=R)
+    bmesh.ops.create_uvsphere(bm, u_segments=64, v_segments=32, radius=R)
     bmesh.ops.reverse_faces(bm, faces=bm.faces[:])  # seen from inside
     uvl = bm.loops.layers.uv.new("UVMap")
     for f in bm.faces:
-        az0 = None
         for l in f.loops:
             d = l.vert.co.normalized()
-            a = math.atan2(d.y, d.x) - yaw0
-            a = (a + math.pi) % (2 * math.pi) - math.pi
-            if az0 is None:
-                az0 = a
-            else:  # one face never straddles the wrap
-                while a - az0 > math.pi:
-                    a -= 2 * math.pi
-                while a - az0 < -math.pi:
-                    a += 2 * math.pi
             e = math.asin(max(-1.0, min(1.0, d.z)))
-            # left of the view = left of the photo (azimuth grows to the left)
-            u = 0.5 - a / unit
-            v = 0.5 + (e - pitch0) / fov_v
-            l[uvl].uv = (u, max(v, v_clear))
+            l[uvl].uv = (0.5, max(0.0, min(1.0, e / (math.pi / 2))))
     me = bpy.data.meshes.new("sky_dome")
     bm.to_mesh(me)
     bm.free()
@@ -662,7 +659,7 @@ def photo_sky(ref=0, clear=0.35, radius=None):
     b = nt.nodes.get("Principled BSDF")
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.image = img
-    tex.extension = "MIRROR"
+    tex.extension = "EXTEND"
     b.inputs["Base Color"].default_value = (0, 0, 0, 1)
     b.inputs["Roughness"].default_value = 1.0
     for k in ("Specular IOR Level", "Specular"):
@@ -672,7 +669,7 @@ def photo_sky(ref=0, clear=0.35, radius=None):
     nt.links.new(tex.outputs["Color"], em)
     if "Emission Strength" in b.inputs:
         b.inputs["Emission Strength"].default_value = 1.0
-    px = np.array(src.pixels[:], dtype=np.float32).reshape(-1, 4)[:, :3].mean(axis=0)
+    px = (zenith + horizon) / 2
     m.diffuse_color = (float(px[0]), float(px[1]), float(px[2]), 1.0)
     me.materials.append(m)
     try:
@@ -734,6 +731,52 @@ import bmesh  # noqa: E402
 _ns["bmesh"] = bmesh
 exec(compile(_src, args.script, "exec"), _ns)
 _mark("script")
+bpy.context.view_layer.update()
+
+# Flat prints hung on a wall (posters, framed pictures, signs) are RECTANGLES.
+# A script that places their four corners where the photo shows them gets a
+# trapezoid: the photo's perspective copied into the 3D (08/12/2026, the
+# posters of a bedroom). Every single-quad near-vertical mesh is squared to
+# the rectangle that best fits it, in its own plane, before anything else.
+def _square_prints():
+    n_ = 0
+    for o in list(bpy.data.objects):
+        if o.type != "MESH" or len(o.data.vertices) != 4 or len(o.data.polygons) != 1:
+            continue
+        mw = o.matrix_world
+        P = [mw @ v.co for v in o.data.vertices]
+        nrm = (P[1] - P[0]).cross(P[2] - P[0])
+        if nrm.length < 1e-9 or abs(nrm.normalized().z) > 0.35:  # rugs, papers on the floor, roofs: not prints
+            continue
+        nrm.normalize()
+        ax = Vector((0, 0, 1)).cross(nrm)
+        if ax.length < 1e-6:
+            continue
+        ax.normalize()
+        up = nrm.cross(ax).normalized()
+        c = sum(P, Vector()) / 4.0
+        us = [(p - c).dot(ax) for p in P]
+        vs = [(p - c).dot(up) for p in P]
+        # Half-size from the corners' mean spread (robust to one skewed corner).
+        hw = sum(abs(u) for u in us) / 4.0
+        hh = sum(abs(v) for v in vs) / 4.0
+        if hw < 0.02 or hh < 0.02:
+            continue
+        inv = mw.inverted()
+        for v_, u, w in zip(o.data.vertices, us, vs):
+            su = 1.0 if u >= 0 else -1.0
+            sv = 1.0 if w >= 0 else -1.0
+            v_.co = inv @ (c + ax * (su * hw) + up * (sv * hh))
+        o.data.update()
+        n_ += 1
+    if n_:
+        print(f"[model3d] squared {n_} wall print(s) to rectangles")
+
+
+try:
+    _square_prints()
+except Exception as e:
+    print("[model3d] squaring prints skipped:", e, file=sys.stderr)
 bpy.context.view_layer.update()
 
 # An open-air set always gets the photo's sky, even when the script forgot
@@ -3251,7 +3294,7 @@ def _sanity():
 
 LIGHT_SCALE = None
 AMBIENT_STRENGTH = 0.35
-if KIND == "set" or args.autofit:
+if (KIND == "set" and not args.simple) or args.autofit:
     if KIND == "set":
         try:
             CAMERA_VERTICALS = _camera_from_verticals(0)
@@ -3416,10 +3459,11 @@ def _persp_grid(ri=0, cell=0.5, only=None):
 
 
 try:
-    _settle()
+    if not args.simple:
+        _settle()
 except Exception as e_:
     print(f"[model3d] settle: {e_}", file=sys.stderr)
-if KIND == "set" and REF_CAMS:
+if KIND == "set" and REF_CAMS and not args.simple:
     try:
         CAMERA_SOLVE = _solve_camera_from_boxes(0)
     except Exception as e_:
@@ -3558,6 +3602,8 @@ try:
     if args.clay:
         _clay_pass(_dressable)
         print("[model3d] clay build: shapes only")
+    elif args.simple:
+        print("[model3d] simple build: flat colours as scripted")
     else:
         print("[model3d] materials textured:", _texture_pass(_dressable))
 except Exception as e:
@@ -3992,7 +4038,10 @@ except Exception as e_:
 # doors stand ~2.05 m — or, with no door, the photo camera at eye height
 # (1.6 m). Nothing changes as the photo camera sees it (25/11/2026).
 EXPORT_SCALE = 1.0
-if KIND == "set" and REF_CAMS:
+# The simple method (9/11) builds at the sizes the agent measured: never
+# rescaled (a photo taken from 1.15 m blew a 2.65 m room up x1.39 and every
+# scene's blocking landed in the wrong places, 08/12/2026).
+if KIND == "set" and REF_CAMS and not args.simple:
     try:
         dh = []
         for it in CHECK:

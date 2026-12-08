@@ -2828,7 +2828,9 @@ if args.live:
         except Exception:
             pass
     _live_look()
-    _PERF_ON = bool(os.environ.get("KOI_LIVE_PERF"))
+    # On by default (one line every 2 s in the engine log): to find out why
+    # orbiting a set is not smooth. KOI_LIVE_PERF=0 turns it off.
+    _PERF_ON = os.environ.get("KOI_LIVE_PERF", "1") != "0"
     _PERF = {}
     def _perf(key, t0):
         if _PERF_ON:
@@ -4551,6 +4553,11 @@ if args.live:
             return False
         elif k == "cam_edit":
             LIVE["cam_edit_at"] = time.time()
+            # Dragging the shot camera (orbiting framed through it) is motion
+            # too: 1 sample while it moves, the full-quality frame after. It
+            # was drawn at full quality every frame (user: "framed, it is slow
+            # to rotate"; the free stage view was smooth).
+            LIVE["moved_at"] = time.time()
             return _cam_edit(c, conn)
         elif k == "cam_begin":  # one undo step per gesture (drag, slider, delete…)
             sid = c.get("shot")
@@ -5203,7 +5210,7 @@ void main() {
         o.draw_view3d(scn, _stage_layer() if LIVE["stage"] else ctx.view_layer, sp, reg, view, proj,
                       do_color_management=True)
         _perf("stage_view3d", t0_)
-        if pov_:  # through the camera: its focus, as the player's preview shows it
+        if pov_ and not LIVE.get("moving"):  # through the camera: its focus, as the player's preview shows it (once still)
             o = _dof_pass(o, cam, w, h, used, "st", proj)
         if LIVE["stage"]:
             t0_ = time.perf_counter()

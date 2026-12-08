@@ -7,7 +7,7 @@
 
 import fs from 'fs';
 import { solveCamera } from './_camera-solve.js';
-import { imageSize } from './_card-models.js';
+import { imageSize, scenesInSet } from './_card-models.js';
 import path from 'path';
 import { runBuilder, modelerScriptPath } from './_blender.js';
 import { readModel, writeModel, modelDir, modelsDir, newModelId, cleanModelId } from './_models.js';
@@ -272,6 +272,23 @@ const UNLISTED_NOTE = 'in NO inventory item, so nothing the photo shows: invente
   + 'make it an indented line under the item it belongs to (start over) or REMOVE it (edit line "- <id>"). A gap between pieces is '
   + 'closed by resizing the pieces the photo shows, never by a filler.';
 
+/** A rebuilt SET: the scenes that happen in it, to be blocked again. */
+function reblockFor(existing) {
+  if (existing.kind !== 'set') return {};
+  let scenes = [];
+  try { scenes = scenesInSet(existing.id, existing.locationId); } catch { /* no project */ }
+  if (!scenes.length) return {};
+  return {
+    reblock: scenes,
+    reblockNote: 'The set changed, so the blocking of every scene in `reblock` was written against the OLD set: '
+      + 'character and prop positions, walks, sits, the set pieces they use (a chair they pull out, a bed they lie on) and '
+      + 'the cameras no longer match it. Re-block EACH of them against the new set NOW: spawn one previz-creator per scene, '
+      + 'all in parallel, each given its storyboardId, storyboardSceneId and scene3dId and the task "the set was rebuilt: '
+      + 'work out the positions, movements, set-piece interactions and cameras again against the new set, keeping the '
+      + 'script, the shots and their timing". If you are a model-builder, put this list in your reply so the caller does it.',
+  };
+}
+
 async function finalize(existing, params) {
   const fail = (error) => ({ success: false, error: `build_model3d final: ${error}`, final: false });
   if (!existing) return fail('pass the `id` of the model you built and reviewed.');
@@ -284,6 +301,21 @@ async function finalize(existing, params) {
     if (src.trim() !== built.trim()) {
       return fail('a script different from the last build: build it first (without `final`), review its images, then call final with no script.');
     }
+  }
+  // The simple method (9/11/2026): the agent judged the review itself; finish.
+  if (existing.mode === 'simple') {
+    writeModel({ ...existing, final: existing.rev, pending: [], updatedAt: new Date().toISOString() });
+    await markCardsBuilding({
+      kind: existing.kind, locationId: existing.locationId, objectId: existing.objectId, modelId: existing.id, rev: existing.rev,
+    }, false);
+    return {
+      success: true,
+      final: true,
+      model: { id: existing.id, name: existing.name, kind: existing.kind, rev: existing.rev, dims: existing.dims },
+      ...reblockFor(existing),
+      note: 'Finished: the card shows this build in 3D. NEVER show the user the review images nor their paths. Tell the user, in '
+        + 'their language and in a few words, that it is done and what still differs from the photo, if anything.',
+    };
   }
   // As close to the photo as it gets: the inventory, the scores, the light.
   const checklist = normChecklist(Array.isArray(params.checklist) ? params.checklist : existing.checklist);
@@ -349,6 +381,7 @@ async function finalize(existing, params) {
     model: { id: existing.id, name: existing.name, kind: existing.kind, rev: existing.rev, dims: existing.dims },
     ...(pending.length ? { pending } : {}),
     ...(fid ? { fidelity: { detail: fid.detail, match: fid.match } } : {}),
+    ...reblockFor(existing),
     note: 'Finished: the card shows this build in 3D. NEVER show the user the review images (orbit, compare, turnaround) '
       + 'nor their paths: they look at the 3D on the card. Tell the user, in their language and in a few words, that it is done and how close it '
       + 'is to the photo; if `pending` lists something still different, name it plainly.',
@@ -414,18 +447,17 @@ export default {
   intent: 'build_model3d',
   description:
     'Model ONE object (a car, a machine, a piece of furniture…) or ONE set (a street, a room, a circuit) in Blender for ' +
-    'the 3D previz, from a Blender Python script YOU write (activate the `3d-modeler` skill first: conventions, helpers, ' +
-    'craft and the review loop). SCULPT IN PASSES: the first build is the blocks only (within ~3 minutes), each later build '
-    + 'EDITS the script for one more pass, never one big script written at once. SHAPES FIRST, THEN MATERIALS: passes 1-4 '
-    + '(blocks, shapes, detail, assembly) build in plain clay; only when EVERY shape is in place, pass 5 gives the materials, '
-    + 'generated (wood, planks, brick, tiles, plaster, stone…) in the colours measured on the photo: never the photo\'s pixels. BUILD IT FROM THE KIT: room(), wall() with door / window / arch openings, stairs(), '
-    + 'table(), chair(), barrel(), house() with its roof, ground(), road()… placed at their real sizes; the script is a '
-    + 'few dozen lines of pieces, never hand-made faces or hand-made camera maths. Pass the script as `scriptFile` (a .py you wrote; edit it and call again to iterate) or ' +
-    'inline `script`. `references`: the photos the model must match, each with the camera you estimate it was taken from ' +
-    '({ image, camera:{ position:[x,y,z], target:[x,y,z], lens:mm } } in the model\'s frame) — the review renders the model ' +
-    'from that camera next to the photo and blended over it. Re-call with the same `id` to rebuild. Returns { model:{ id, ' +
-    'path, dims, triangles }, review } with the review images attached. Use it in a scene with prop `model: <id>` or ' +
-    'set `model: <id>`.',
+    'the 3D previz, from a Blender Python script YOU write (activate the `3d-modeler` skill first: conventions, the KIT ' +
+    'of pieces, the cameras and the review loop). THE METHOD (user, 08/12/2026: the 9 November one): measure the photos, ' +
+    'write the script BUILT FROM THE KIT (room, wall openings, doors, windows, stairs, house, table, chair, lathe, extrude…) ' +
+    'at the measured sizes, every surface one flat pbr colour from photo_color, estimate each photo camera; build, LOOK at ' +
+    'the review, fix the camera (whole model off) or the part (one part off), rebuild with the same `id`, up to ~5 rounds, ' +
+    'then `final: true`. Built exactly as written: no clay passes, no anchors, no automatic fitting or colouring. Pass the ' +
+    'script as `scriptFile` (a .py you wrote; edit it and call again to iterate) or inline `script`. `references`: the photos ' +
+    'the model must match, each with the camera you estimate it was taken from ({ image, camera:{ position:[x,y,z], ' +
+    'target:[x,y,z], lens:mm } } in the model\'s frame) — the review renders the model from that camera next to the photo ' +
+    'and blended over it. Returns { model:{ id, path, dims, triangles }, review } with the review images attached. Use it ' +
+    'in a scene with prop `model: <id>` or set `model: <id>`.',
   thinkingHint: 'Modeling in 3D',
   permission: 'write',
 
@@ -544,6 +576,16 @@ export default {
     // places, fits, colours and lights it): the clay passes 1-4 are the old
     // flow (25/11/2026: an agent read an old "pass 1" section and built in
     // clay, three builds, nothing final). Only a piece of a set (inSet) keeps them.
+    // THE SIMPLE METHOD (user, 08/12/2026: "the algorithm of 9 November,
+    // faster and closer"): a model built from the agent's own Blender script,
+    // with no inventory / parts program, is built exactly as written: its
+    // camera, its flat colours, no clay passes, no auto-fit / auto-look /
+    // photo AI, and `final` without the later gates. The kit pieces remain
+    // available inside the script (that is the speed we keep).
+    let hasStoredParts = false;
+    if (existing) { try { hasStoredParts = fs.existsSync(path.join(modelDir(existing.id), 'parts.json')); } catch { /* none */ } }
+    const simple = !Array.isArray(params.parts) && !Array.isArray(params.partsPatch) && !hasStoredParts
+      && ((typeof params.script === 'string' && params.script.trim()) || params.scriptFile || existing?.mode === 'simple');
     const setLike = params.kind === 'set' || (!params.kind && existing?.kind === 'set');
     const hasRefs = (Array.isArray(params.references) ? params.references : existing?.references || []).length > 0;
     const pieceOfSet = (Array.isArray(params.references) ? params.references : []).some((r) => r?.inSet);
@@ -552,7 +594,8 @@ export default {
     // from a photo is built in plain CLAY until its structure matches the
     // photo (not 100 %, but not different); then the next build dresses it
     // (materials, lights) and can finish. The tool decides the pass.
-    if (setLike && hasRefs && !pieceOfSet) params = { ...params, pass: existing?.structureOk ? 5 : 1 };
+    if (simple) params = { ...params, pass: undefined };
+    else if (setLike && hasRefs && !pieceOfSet) params = { ...params, pass: existing?.structureOk ? 5 : 1 };
     // SMALL FIXES GO THROUGH tweak_model3d (seconds, not a build): a patch of
     // 1-3 parts on a model whose scene is ready for it is refused here.
     if (existing && editSmall && !params.references && !params.resetFit) {
@@ -751,7 +794,7 @@ export default {
     // places what hangs off the floor (without it a lamp / window / beam was
     // built at the camera, 25/11/2026). SAM 3 outlines are OFF (user: the
     // models got worse with them; its shape gate kept rejecting parts).
-    if (refs[0]?.image && params.photoAI !== false) {
+    if (refs[0]?.image && params.photoAI !== false && !simple) {
       try {
         const { photoDepth, inventoryMasks } = await import('./_photo-ai.js');
         const aiDir = path.join(modelsDir(), '.photo-ai');
@@ -763,8 +806,8 @@ export default {
         fs.writeFileSync(aiFile, JSON.stringify({ depth: depth ? { 0: depth } : {}, masks: params.photoMasks === true ? masks : {} }), 'utf8');
       } catch (e) { channel.log('model3d', `photo AI skipped: ${e.message}`); }
     }
-    const autoFit = params.autoFit !== false;
-    const autoLook = params.autoLook !== false;
+    const autoFit = !simple && params.autoFit !== false;
+    const autoLook = !simple && params.autoLook !== false;
     const kind = params.kind === 'set' || (!params.kind && existing?.kind === 'set') ? 'set' : 'object';
 
     const cardRef = {
@@ -794,7 +837,8 @@ export default {
         // The walls the 3D sanity check holds every piece inside.
         ...((program || []).some((p) => p.kind === 'room') ? ['--rooms', program.filter((p) => p.kind === 'room').map((p) => p.id).join(',')] : []),
         ...((program || []).some((p) => p.kind === 'wall') ? ['--wallparts', program.filter((p) => p.kind === 'wall').map((p) => p.id).join(',')] : []),
-        ...([1, 2, 3, 4].includes(Number(params.pass)) ? ['--clay'] : [])];
+        ...([1, 2, 3, 4].includes(Number(params.pass)) ? ['--clay'] : []),
+        ...(simple ? ['--simple'] : [])];
       await runBuilder(builderArgs, {
         script: modelerScriptPath(),
         pool: 'model',
@@ -812,7 +856,7 @@ export default {
     // The camera the OBJECTS measured (their heights, foot and top in the photo):
     // the stored camera follows, and the next anchor solve starts from it.
     // The photo camera as the tool measured it (tilt from the photo's verticals, height from the objects).
-    if (stats.photoCamera?.position && refs[0]) {
+    if (!simple && stats.photoCamera?.position && refs[0]) {
       refs[0].camera = { ...(refs[0].camera || {}), ...stats.photoCamera };
       if (!stats.photoCamera.roll) delete refs[0].camera.roll;
     }
@@ -849,6 +893,8 @@ export default {
       objectId: params.objectId ?? existing?.objectId,
       characterId: params.characterId ?? existing?.characterId,
       dims: stats.dims,
+      // Built with the simple method (the agent's own script; see `simple`).
+      mode: simple ? 'simple' : undefined,
       // Under the open sky (it has the photo's sky): its card shows it in daylight.
       openAir: !!stats.openAir,
       triangles: stats.triangles,
@@ -1057,7 +1103,15 @@ export default {
       },
       ...(review.orbit?.length ? { orbitNote: `The orbit images (a 3 x 3 grid: [photo | 35 left | 15 left / 15 right | 35 right | a little higher / from above | above left | above right], turning round what the photo looks at) show whether the stage holds up from other points: nothing floating, broken or smeared into streaks.` } : {}),
       _reviewImages: assetSheetFile ? [assetSheetFile, ...images] : images,
-      ...(structureNow ? (model.structureOk && !existing?.structureOk
+      ...(simple ? {
+        method: 'simple',
+        simpleNote: 'LOOK at every image. Turnaround (object: front / side / back / three-quarter; set: three corners + top): the '
+          + 'proportions and that it reads at once as what it is. Per photo [photo | model from the photo camera | blend]: the model must '
+          + 'sit ON the photo, outline over outline. The WHOLE model off the same way (shifted, bigger, smaller, tilted) = the camera '
+          + 'estimate is wrong: fix the camera in `references`, not the model. ONE part off = fix that part\'s numbers in the script. '
+          + 'Rebuild with the same id, up to ~5 rounds, then `final: true`.',
+      } : {}),
+      ...(structureNow && !simple ? (model.structureOk && !existing?.structureOk
         ? { structure: 'MATCHES', structureNote: 'The STRUCTURE matches the photo. The NEXT build_model3d (no edit) dresses it — materials and lights from the photo — and can finish it.' }
         : (!model.structureOk ? { structure: 'NOT YET', structureOff: structureNow.off, structureNote: 'Built in plain CLAY: materials and lights come only once the STRUCTURE matches the photo (not 100 %, but not different): fix these structural parts in 3D (tweak_model3d), then build again.' } : {})) : {}),
       ...((stats.review?.references?.[0]?.lightZones || []).length ? {

@@ -289,3 +289,29 @@ export function syncCardModels() {
   }
   return out;
 }
+
+/**
+ * The previz scenes that happen in a set (by its model or by its location
+ * card): when the set is rebuilt their blocking (positions, walks, the props
+ * the characters use, the cameras) was written against the OLD set and must
+ * be worked out again against the new one (08/12/2026).
+ */
+export function scenesInSet(modelId, locationId) {
+  const out = [];
+  for (const s of listScenes()) {
+    let scene = null;
+    try { scene = readScene(s.id); } catch { continue; }
+    if (!scene || scene.cardPreview) continue;
+    const { sb, sc } = _storyScene(scene);
+    const here = scene.set?.model === modelId
+      || (locationId && sb && sc && _locationIds(sb, sc).includes(locationId));
+    if (!here) continue;
+    out.push({
+      scene3dId: scene.id,
+      name: scene.name || null,
+      storyboardId: scene.storyboard?.id || null,
+      storyboardSceneId: scene.storyboard?.sceneId || null,
+    });
+  }
+  return out;
+}

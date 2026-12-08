@@ -390,6 +390,11 @@ export async function fetchMediaModelRows(kind) {
         labels: Array.isArray(m.labels)
           ? m.labels.map((l) => (typeof l === 'string' ? l : l && l.slug)).filter(Boolean)
           : [],
+        // Inputs the model cannot run without, and the generation options it
+        // accepts (aspect ratios / resolutions / durations): the GUI prompt
+        // bar offers only these for the chosen model.
+        requires: Array.isArray(m.requires) ? m.requires : [],
+        params: m.params && typeof m.params === 'object' ? m.params : {},
       }));
   } catch {
     return [];
