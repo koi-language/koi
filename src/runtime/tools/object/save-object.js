@@ -82,8 +82,8 @@ function _validate(obj) {
   }
   if (obj.views !== undefined && obj.views !== null) {
     if (!Array.isArray(obj.views) || obj.views.some((v) => !_isObj(v) ||
-        ['id', 'label', 'path'].some((k) => v[k] !== undefined && v[k] !== null && !_isStr(v[k])))) {
-      return '"views" (when provided) must be an array of { id?, label?, path? } objects with string values.';
+        ['id', 'label', 'path', 'photo'].some((k) => v[k] !== undefined && v[k] !== null && !_isStr(v[k])))) {
+      return '"views" (when provided) must be an array of { id?, label?, path?, photo? } objects with string values.';
     }
   }
   if (obj.details !== undefined && obj.details !== null) {
@@ -181,6 +181,9 @@ function _normViews(v) {
       id,
       label: _isStr(view.label) ? view.label.trim() : '',
       path: (_isStr(view.path) && view.path.trim()) ? view.path.trim() : null,
+      // The card photo this view recreates with the same framing: the card's
+      // 3D looks from that photo's camera when the view is clicked.
+      ...((_isStr(view.photo) && view.photo.trim()) ? { photo: view.photo.trim() } : {}),
     });
   });
   return out;
@@ -282,7 +285,7 @@ export default {
     'object.handle is the BARE @mention WITHOUT the leading "@": when set together with at least one photo, the first photo is registered under `@handle`. ' +
     'object.description is a strong visual description of the object (shape, materials, colours, markings, condition). object.category is free text (e.g. "vehicle", "prop"); object.tags an optional string array. ' +
     'object.photos is an OPTIONAL array of ABSOLUTE file paths: the INPUT reference photos that DEFINE the object (pointers only, bytes never copied); photos[0] is the hero. ' +
-    'object.views is the list of views, [{ id, label, path }]: labels are free text owned by the user, a view with path null is an empty slot. They are usually filled by generate_object_sheet (views threeQuarter, front, side = the sheet crops, placed first) and, for extra views on demand, generate_object_view, not by hand. ' +
+    'object.views is the list of views, [{ id, label, path, photo? }]: labels are free text owned by the user; a view that recreates one of object.photos with the same framing names that photo in `photo` (the card\'s 3D then looks from its camera); a view with path null is an empty slot. They are usually filled by generate_object_sheet (views threeQuarter, front, side = the sheet crops, placed first) and, for extra views on demand, generate_object_view, not by hand. ' +
     'object.details is the list of story-critical DETAILS, [{ id, label, path }]: close-ups of a specific part of the object (label = what it shows, e.g. "number 4417 painted on the boxcar door", "dented fuel tank, left side") or INTERIOR views (label starting with "Interior:", e.g. "Interior: cabin toward the windshield"); ids are unique kebab/camel strings, path is an absolute path or null (an empty slot waiting to be generated). They are filled by generate_object_detail (by detailId for an existing slot), not by hand. ' +
     'object.sheet is the absolute path of the generated object SHEET and object.sheetCells its detected normalized cell rects [{x,y,w,h}] in the order threeQuarter, front, side: both set by generate_object_sheet, not by hand. ' +
     'object.image is READ-ONLY, derived: the first view with an image, else photos[0]. object.model is an optional build_model3d model id (the object\'s 3D model) so the previz reuses it. ' +

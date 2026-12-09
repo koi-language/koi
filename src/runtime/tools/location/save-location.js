@@ -83,8 +83,8 @@ function _validate(loc) {
   }
   if (loc.views !== undefined && loc.views !== null) {
     if (!Array.isArray(loc.views) || loc.views.some((v) => !_isObj(v) ||
-        ['id', 'label', 'path'].some((k) => v[k] !== undefined && v[k] !== null && !_isStr(v[k])))) {
-      return '"views" (when provided) must be an array of { id?, label?, path? } objects with string values.';
+        ['id', 'label', 'path', 'photo'].some((k) => v[k] !== undefined && v[k] !== null && !_isStr(v[k])))) {
+      return '"views" (when provided) must be an array of { id?, label?, path?, photo? } objects with string values.';
     }
     const hero = _normViews(loc.views).find((v) => v.path)?.path ?? null;
     if (_isStr(loc.plate) && loc.plate.trim() && loc.plate.trim() !== hero) {
@@ -128,6 +128,9 @@ function _normViews(v) {
       id,
       label: _isStr(view.label) ? view.label.trim() : '',
       path: (_isStr(view.path) && view.path.trim()) ? view.path.trim() : null,
+      // The card photo this view recreates with the same framing: the card's
+      // 3D looks from that photo's camera when the view is clicked.
+      ...((_isStr(view.photo) && view.photo.trim()) ? { photo: view.photo.trim() } : {}),
     });
   });
   return out;
@@ -213,7 +216,7 @@ export default {
     'Required: location.name (non-empty). location.id is OPTIONAL — a kebab-case slug that MUST match the on-disk filename; when omitted it is derived from the name. ' +
     'location.handle is the BARE @mention WITHOUT the leading "@" (e.g. "comedor") — when set together with at least one photo, the first photo is registered under `@handle` so `@handle` resolves in prompts. ' +
     'location.description is what the place looks like. location.photos is an OPTIONAL array of ABSOLUTE file paths — POINTERS only, bytes never copied; photos[0] is the hero image. ' +
-    'location.views is the list of establishing views, [{ id, label, path }]: labels are free text owned by the user, and there are no fixed angles. They are usually added by generate_location_plate, not by hand. location.plate is READ-ONLY, derived from the first view with an image. ' +
+    'location.views is the list of establishing views, [{ id, label, path, photo? }]: labels are free text owned by the user, and there are no fixed angles. A view that recreates one of location.photos with the same framing (e.g. a colour remake of an old photo) names that photo in `photo`: the card\'s 3D then looks from that photo\'s camera when the view is clicked. They are usually added by generate_location_plate, not by hand. location.plate is READ-ONLY, derived from the first view with an image. ' +
     'location.model is the set\'s 3D model (a build_model3d id, normally attached by build_model3d with locationId): every 3D previz scene in this place uses it. ' +
     'location.details is an OPTIONAL array of ABSOLUTE paths to close-up / detail shots of the place (pointers only) — distinct from location.photos, which are the INPUT reference photos that DEFINE the location. ' +
     'Auto-set by the tool: updatedAt=now (UTC ISO), createdAt preserved, id slugged from name when omitted. ' +
