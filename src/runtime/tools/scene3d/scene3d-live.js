@@ -482,5 +482,8 @@ function _started(key, id, scene, port, surfaceLib) {
     characters: (scene.characters || []).map((c) => ({ id: c.id, name: c.name, characterId: c.characterId })),
     aspect: (scene.resolution?.width || 16) / (scene.resolution?.height || 9),
     surface: !!surfaceLib,
+    // How many scenes the GUI may hold live at once: past it, every start
+    // evicts a scene some view still shows.
+    liveSlots: MAX_BLENDERS,
   };
 }
