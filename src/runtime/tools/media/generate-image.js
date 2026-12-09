@@ -137,6 +137,7 @@ const _RES_TO_PX = {
   '1k': 1024, '1024': 1024,
   '2k': 2048, '2048': 2048,
   '4k': 4096, '4096': 4096,
+  '8k': 8192, '8192': 8192,
 };
 
 /**
@@ -1265,7 +1266,22 @@ const generateImageAction = {
       referenceImages,
     };
     // Model-specific escape hatch (see generate-video / video-generator skill).
-    const _extra = action.extraParams || action.extra_params;
+    let _extra = action.extraParams || action.extra_params;
+    // A video context (`video_url`, e.g. nano-banana-3/video-to-image) given
+    // as a LOCAL file travels inline as a data: URL; the gateway uploads it.
+    // URLs (http/https, YouTube) pass through untouched.
+    if (_extra && typeof _extra === 'object' && typeof _extra.video_url === 'string') {
+      const _vp = _extra.video_url.replace(/^file:\/\//, '');
+      if (!/^(https?:|data:)/i.test(_vp) && fs.existsSync(_vp)) {
+        const _vbuf = fs.readFileSync(_vp);
+        if (_vbuf.length > 15 * 1024 * 1024) {
+          return { success: false, error: `generate_image: extra_params.video_url is ${(_vbuf.length / 1048576).toFixed(1)} MB; the model takes at most 15 MB. Trim or re-encode the video first.` };
+        }
+        const _vext = path.extname(_vp).toLowerCase();
+        const _vmime = _vext === '.mov' ? 'video/quicktime' : _vext === '.webm' ? 'video/webm' : 'video/mp4';
+        _extra = { ..._extra, video_url: `data:${_vmime};base64,${_vbuf.toString('base64')}` };
+      }
+    }
     if (_extra && typeof _extra === 'object') genOpts.extraParams = _extra;
     if (effectiveAspect) genOpts.aspectRatio = effectiveAspect;
     if (effectiveResolution) genOpts.resolution = effectiveResolution;
@@ -1482,7 +1498,7 @@ const generateImageAction = {
         if (!img.b64 && img.url) {
           const dl = await fetchAssetBuffer(img.url, { kind: 'image' });
           if (dl.ok) {
-            const ext = dl.contentType.includes('png') ? 'png' : dl.contentType.includes('webp') ? 'webp' : 'png';
+            const ext = dl.contentType.includes('svg') ? 'svg' : dl.contentType.includes('png') ? 'png' : dl.contentType.includes('webp') ? 'webp' : /jpe?g/.test(dl.contentType) ? 'jpg' : 'png';
             const filename = buildDescribedFilename({ slug, fallback: 'image', index: i, ext });
             const filePath = path.join(saveDir, filename);
             fs.writeFileSync(filePath, dl.buffer);

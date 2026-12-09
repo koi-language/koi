@@ -3066,7 +3066,11 @@ if args.live:
                         box = (q.copy(), q.copy()) if box is None else (
                             Vector((min(box[0].x, q.x), min(box[0].y, q.y), min(box[0].z, q.z))),
                             Vector((max(box[1].x, q.x), max(box[1].y, q.y), max(box[1].z, q.z))))
-                box = (box[0], box[1], e1, e2)
+                # Its height: the LOWEST wall top. A backdrop outside a window
+                # (a night sky slab) stands taller than the room and made a
+                # view above the ceiling read as "inside".
+                top_ = min(max((ob.matrix_world @ Vector(c_)).z for c_ in ob.bound_box) for ob, _c, _n in sl)
+                box = (box[0], Vector((box[1].x, box[1].y, min(box[1].z, top_))), e1, e2)
             if box is None and set_kind == "room":
                 box = (Vector((-W / 2, -D / 2, 0.0)), Vector((W / 2, D / 2, H)), Vector((1, 0, 0)), Vector((0, 1, 0)))
             LIVE["walls_box"] = box
@@ -3085,9 +3089,11 @@ if args.live:
         LIVE.pop("cut_dirty", None)
         want = set()
         if on and LIVE["stage_view"] and _view_inside(LIVE["stage_view"]["pos"]):
-            # Standing in the room: it is seen as it is, every wall in place.
-            LIVE["cut_want"] = set()
-            _apply_cut(set())
+            # Standing in the room: it is seen as it is, every wall in place,
+            # save what the occluder pass found standing in front of the action.
+            want = set(LIVE.get("occl_hide", set()))
+            LIVE["cut_want"] = want
+            _apply_cut(want)
             return
         if on and LIVE["stage_view"]:
             pos, tgt = LIVE["stage_view"]["pos"], LIVE["stage_view"]["tgt"]
@@ -3194,7 +3200,22 @@ if args.live:
                 if (w - o).length >= far:
                     continue
                 depth = (w - pos).dot(fwd)
-                if (sz[0] <= 0.6 and sz[1] >= 1.5) or depth >= nearest - 0.4:
+                slab_like = sz[0] <= 0.6 and sz[1] >= 1.5
+                if set_kind == "room" and not slab_like and _outside(lo, hi):
+                    # A piece merged along the shell (a dado, the pictures of
+                    # every wall) only counts where it lines a wall the view
+                    # looks THROUGH: hit on a side wall or the floor, its cut
+                    # would slice the room (floor, table) in front of the cast.
+                    # Seen from above the room the view passes OVER every
+                    # wall: only the ceiling can stand in the way (a cut at a
+                    # wall's dado would slice the room above the table).
+                    above = pos.z > H
+                    through = (not above and abs(w.x) > W / 2 - 0.6 and w.x * pos.x > 0 and abs(pos.x) > W / 2) \
+                        or (not above and abs(w.y) > D / 2 - 0.6 and w.y * pos.y > 0 and abs(pos.y) > D / 2) \
+                        or (w.z > H - 0.3 and above)
+                    if not through:
+                        continue
+                if slab_like or depth >= nearest - 0.4:
                     hide.add(ob.name)
                 else:
                     clip = max(clip, depth + 0.1)
@@ -4445,6 +4466,9 @@ if args.live:
             LIVE["view_seq"] = c.get("seq")  # echoed in follow: the GUI skips older views
             if time.time() - LIVE.get("time_at", 0.0) >= 0.4:  # the clock is still: only it clears the view
                 LIVE["occl_hide"], LIVE["occl_clip"] = set(), None
+                # Once the view settles, what stands in front of the action
+                # from HERE goes again (a set's walls the dollhouse cut misses).
+                LIVE["occl_once"] = True
             LIVE["cut_dirty"] = True
             # Orbiting draws fast (1 sample, like playback); the full-quality
             # frame lands a beat after it stops.
@@ -4631,6 +4655,23 @@ if args.live:
                                                        "times": [float(t_) for t_ in c.get("times") or []],
                                                        "w": int(c.get("w") or 320), "h": int(c.get("h") or 180)})
             return False
+        elif k == "stage_diag":  # diagnostics: what the stage view hides, cuts and where it stands
+            sv_ = LIVE.get("stage_view") or {}
+            vl_ = _stage_layer()
+            hid_ = sorted(o_.name for o_ in scn.objects if o_.type == "MESH" and o_.hide_get(view_layer=vl_))
+            near_ = None
+            if LIVE.get("occl_clip") is not None and sv_:
+                near_ = (LIVE["occl_clip"] - sv_["pos"]).dot((sv_["tgt"] - sv_["pos"]).normalized())
+            _diag = {
+                "pos": list(sv_.get("pos") or []), "tgt": list(sv_.get("tgt") or []), "lens": sv_.get("lens"),
+                "ortho": sv_.get("ortho"), "pov": LIVE.get("stage_pov"), "follow": LIVE.get("stage_follow"),
+                "track": LIVE.get("stage_track"), "set": [set_kind, W, D, H],
+                "inside": bool(sv_) and _view_inside(sv_["pos"]), "cut": sorted(LIVE.get("cut") or []),
+                "occl_hide": sorted(LIVE.get("occl_hide") or []), "near": near_, "hidden_on_layer": hid_,
+                "slabs": [ob_.name for ob_, _c, _n in _slabs()], "lit_for": LIVE.get("lit_for"),
+                "engine": scn.render.engine, "stage_dim": LIVE.get("stage_dim")}
+            _send_json({"type": "stage_diag", "data": json.loads(json.dumps(_diag, default=str))}, only=conn)
+            return False
         elif k == "diag":  # diagnostics: heaviest objects (evaluated triangles)
             dg_ = bpy.context.evaluated_depsgraph_get()
             rows = []
@@ -4768,6 +4809,10 @@ if args.live:
                 _perf("frame_set", t0_)
                 if LIVE.get("main_fr") is not None:
                     LIVE["time_at"] = now  # the clock itself moved, not a camera edit
+                else:
+                    # First frame of the scene (or of the stage): the walls in
+                    # front of the action go now, not only once the clock runs.
+                    LIVE["occl_once"] = True
                 LIVE["main_fr"] = fr
                 LIVE["clock_at"] = now
                 # Playing: one draw per frame (two only for a lone change).
@@ -4802,9 +4847,10 @@ if args.live:
                 _follow_active_cam()
             elif stage_on and LIVE.get("stage_track") and not LIVE.get("stage_pov"):
                 _track_overview()
-            if stage_on and not LIVE.get("stage_pov") and now - LIVE.get("time_at", 0.0) < 0.4 \
-                    and now - LIVE.get("occl_at", 0.0) >= 0.1:
+            if stage_on and not LIVE.get("stage_pov") and ((LIVE.get("occl_once") and now - LIVE.get("moved_at", 0.0) >= 0.3) or (
+                    now - LIVE.get("time_at", 0.0) < 0.4 and now - LIVE.get("occl_at", 0.0) >= 0.1)):
                 LIVE["occl_at"] = now
+                LIVE.pop("occl_once", None)
                 t0_ = time.perf_counter()
                 _stage_occluders()
                 _perf("stage_occluders", t0_)

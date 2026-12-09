@@ -395,6 +395,9 @@ export async function fetchMediaModelRows(kind) {
         // bar offers only these for the chosen model.
         requires: Array.isArray(m.requires) ? m.requires : [],
         params: m.params && typeof m.params === 'object' ? m.params : {},
+        // When the provider published the endpoint (ISO), or null: the GUI
+        // lists the newest models first.
+        releasedAt: typeof m.releasedAt === 'string' ? m.releasedAt : null,
       }));
   } catch {
     return [];
