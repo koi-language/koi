@@ -1214,6 +1214,35 @@ export class MediaLibrary {
     return ok;
   }
 
+  /** Rename a category on every row that carries it (case-insensitive), keeping its
+   *  place in each row's list, plus its entry in the empty-categories registry. A
+   *  change of case only ("Cartagena" → "cartagena") is a rename too. Returns the
+   *  number of rows touched. */
+  async renameCategory(oldName, newName) {
+    if (typeof oldName !== 'string' || typeof newName !== 'string') return 0;
+    const from = oldName.trim().toLowerCase();
+    const to = newName.trim();
+    if (!from || !to) return 0;
+    const table = await this._ensureTable();
+    const rows = await table.query().limit(100000).toArray();
+    let touched = 0;
+    for (const r of rows) {
+      let cats;
+      try {
+        const meta = r.metadata_json ? JSON.parse(r.metadata_json) : {};
+        cats = Array.isArray(meta.categories) ? meta.categories : [];
+      } catch { continue; }
+      if (!cats.some((c) => typeof c === 'string' && c.toLowerCase() === from)) continue;
+      const next = _normaliseCategories(cats.map((c) => (typeof c === 'string' && c.toLowerCase() === from ? to : c)));
+      if (await this._writeCategories(r.id, next)) touched++;
+    }
+    const reg = this._readEmptyCategoriesFile();
+    if (reg.some((c) => c.toLowerCase() === from)) {
+      this._writeEmptyCategoriesFile(_normaliseCategories(reg.map((c) => (c.toLowerCase() === from ? to : c))));
+    }
+    return touched;
+  }
+
   /** Remove a single category from a row. Case-insensitive match. */
   async removeCategory(id, category) {
     if (!category || typeof category !== 'string') return false;
