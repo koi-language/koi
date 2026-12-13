@@ -2950,6 +2950,25 @@ if args.live:
                 side = Vector((sq.x * math.cos(a) - sq.y * math.sin(a), sq.x * math.sin(a) + sq.y * math.cos(a), 0))
             hs = LIVE["home_side"] = ((S.get("id"), DUR_MS), side)
         scn.frame_set(keep)
+        if CAMS and not S.get("cardPreview"):
+            # The shot's camera is part of the picture: the view holds it
+            # with the cast (or alone, on a blank shot) and what it looks at,
+            # seen a little from the SIDE so the camera reads in the view and
+            # the scene is understood (from the side it films from, the view
+            # sat behind it and the camera was out of frame).
+            active = CAMS.get(LIVE.get("stage_shot"))
+            for sid_, cam_ in CAMS.items():
+                if active is not None and cam_ is not active:
+                    continue
+                tob_ = bpy.data.objects.get(f"cam_target_{sid_}")
+                cp_ = cam_.matrix_world.translation.copy()
+                pts.append(cp_)
+                if tob_ is not None and not who:
+                    tp_ = tob_.matrix_world.translation.copy()
+                    pts += [tp_, Vector((tp_.x, tp_.y, 0.0))]
+            a = math.radians(60)
+            sd = hs[1]
+            hs = (hs[0], Vector((sd.x * math.cos(a) - sd.y * math.sin(a), sd.x * math.sin(a) + sd.y * math.cos(a), 0.0)))
         if not pts:
             # No cast (a card's 3D view): frame what the set holds — a
             # single object fills the view, a room shows whole.
@@ -3584,11 +3603,16 @@ if args.live:
         for cid in _near_active_cam(cast or list(CHARS)):
             root = CHARS[cid]["root"].matrix_world.translation
             pts += [root.copy(), root + Vector((0, 0, float(CHARS[cid].get("height") or 1.7)))]
+        tob = bpy.data.objects.get(f"cam_target_{LIVE['stage_shot']}")
         if not pts:
-            tob = bpy.data.objects.get(f"cam_target_{LIVE['stage_shot']}")
             if tob is None:
                 return None, []
             pts = [tob.matrix_world.translation.copy()]
+        # The shot's camera is part of the overview: always in frame, so the
+        # scene reads (who is filmed, and from where).
+        cam = CAMS.get(LIVE.get("stage_shot"))
+        if cam is not None and not S.get("cardPreview"):
+            pts.append(cam.matrix_world.translation.copy())
         lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
         hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
         return (lo + hi) / 2, pts
@@ -3625,7 +3649,16 @@ if args.live:
             d = v.normalized() if v.length > 1e-4 else Vector((0, -1, 0.6)).normalized()
             fit = _fit_dist(c, pts, d, sv["lens"])
             if LIVE.pop("track_recentre", False):
-                # Just switched on: centred on the cast, fitted, from this angle.
+                # Just switched on: centred on the cast and the camera, fitted,
+                # from the home angle (a little from the side, camera in view).
+                try:
+                    hp, ht, _hl = _stage_home()
+                    hv = hp - ht
+                    if hv.length > 1e-4:
+                        d = hv.normalized()
+                        fit = _fit_dist(c, pts, d, sv["lens"])
+                except Exception:
+                    pass
                 LIVE["track_off"] = {"d": d, "shift": Vector((0, 0, 0)), "zoom": 1.0, "dist": fit}
             else:
                 LIVE["track_off"] = {"d": d, "shift": sv["tgt"] - c, "zoom": max(0.05, v.length / fit), "dist": v.length}
@@ -5651,6 +5684,75 @@ def body_snaps(f0, f1):
     return out
 
 
+def motion(f0, f1):
+    """How each body really moves over [f0, f1], read off the 3D: stretches
+    of 'moving' (m/s), 'tumbling' (the trunk turning over fast) or 'still',
+    measured against what it stands on (a body lying on a moving train is
+    still). The take's action is timed to these, never to the script's pace."""
+    def _frame(ms):
+        return int(round(float(ms) * FPS / 1000.0)) + 1
+    carriers = {}
+    for a_ in S.get("actions") or []:
+        cid = a_.get("character")
+        pid = a_.get("aboard") or (a_.get("prop") if (a_.get("type") or "").lower() == "ride" else None)
+        if cid and pid and a_.get("startMs") is not None and a_.get("endMs") is not None:
+            carriers.setdefault(cid, []).append((_frame(a_["startMs"]), _frame(a_["endMs"]), pid))
+    step = max(1, int(round(0.2 * FPS)))
+    dt = step / float(FPS)
+    prev, seqs = {}, {cid: [] for cid in CHARS}
+    for fr in range(f0, f1 + 1, step):
+        scn.frame_set(fr)
+        for cid, parts in CHARS.items():
+            sup = next((pid for fs, fe, pid in carriers.get(cid, ()) if fs <= fr <= fe), None)
+            ob = bpy.data.objects.get(f"prop_{sup}") if sup else None
+            m = parts["hips"].matrix_world.copy()
+            if ob:
+                m = ob.matrix_world.inverted() @ m
+            p_ = prev.get(cid)
+            if p_ is not None:
+                if p_[0] != sup and seqs[cid]:  # climbed aboard: frames differ, keep the last state
+                    seqs[cid].append((p_[2], fr, seqs[cid][-1][2], seqs[cid][-1][3], 0.0))
+                else:
+                    spd = (m.translation - p_[1].translation).length / dt
+                    # The trunk turning over: any fast turn while the body is
+                    # not upright (a log-roll spins round the spine), or its
+                    # up axis tipping; a pivot on the feet is no tumble.
+                    u0 = (p_[1].to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+                    u1 = (m.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+                    ang = p_[1].to_quaternion().rotation_difference(m.to_quaternion()).angle
+                    ang = min(ang, 2 * math.pi - ang)
+                    upright = min(u0.z, u1.z) > 0.8
+                    turn = math.degrees(u0.angle(u1, 0.0) if upright else ang) / dt
+                    state = "still" if spd < 0.3 and turn < 20 else ("tumbling" if turn >= 150 else "moving")
+                    seqs[cid].append((p_[2], fr, state, spd, turn * dt))
+            prev[cid] = (sup, m, fr)
+    out = []
+    for cid, seq in seqs.items():
+        segs = []
+        for a, b, st, spd, deg in seq:
+            if segs and segs[-1]["state"] == st:
+                segs[-1]["b"] = b
+                segs[-1]["v"].append(spd)
+                segs[-1]["deg"] += deg
+            else:
+                segs.append({"a": a, "b": b, "state": st, "v": [spd], "deg": deg})
+        # A blip shorter than 0.4 s is noise: it joins the stretch before it.
+        merged = []
+        for g in segs:
+            if merged and ((g["b"] - g["a"]) / float(FPS) < 0.4 or merged[-1]["state"] == g["state"]):
+                merged[-1]["b"] = g["b"]
+                merged[-1]["v"] += g["v"]
+                merged[-1]["deg"] += g["deg"]
+            else:
+                merged.append(g)
+        for g in merged:
+            out.append({"character": cid, "fromMs": int(round((g["a"] - 1) * 1000.0 / FPS)),
+                        "toMs": int(round((g["b"] - 1) * 1000.0 / FPS)), "state": g["state"],
+                        **({"speed": round(sum(g["v"]) / len(g["v"]), 1)} if g["state"] == "moving" else {}),
+                        **({"turns": round(g["deg"] / 360.0, 1)} if g["state"] == "tumbling" else {})})
+    return out
+
+
 def in_frame(cam, f0, f1):
     """Who and what this camera actually SEES over [f0, f1] — the per-shot
     continuity (which references a generation needs), derived from the 3D
@@ -5659,6 +5761,20 @@ def in_frame(cam, f0, f1):
     from bpy_extras.object_utils import world_to_camera_view
     frames = sorted({f0, (f0 + f1) // 2, f1})
     chars, props = {}, {}
+
+    def _prop_in_view(ob):
+        # Any part of its volume, not its origin: a long train whose origin
+        # sits off-screen still fills the frame with its boxcars.
+        pts = []
+        for o_ in [ob, *ob.children_recursive]:
+            if o_.type == "MESH":
+                mw = o_.matrix_world
+                pts += [mw @ Vector(c) for c in o_.bound_box]
+        qs = [q for q in (world_to_camera_view(scn, cam, v) for v in (pts or [ob.matrix_world.translation])) if q.z > 0]
+        if not qs:
+            return False
+        xs, ys = [q.x for q in qs], [q.y for q in qs]
+        return max(xs) >= 0 and min(xs) <= 1 and max(ys) >= 0 and min(ys) <= 1
     for fr in frames:
         scn.frame_set(fr)
         for cid, parts in CHARS.items():
@@ -5674,12 +5790,13 @@ def in_frame(cam, f0, f1):
                 c["frames"] += 1
                 c["share"] = max(c["share"], round(share, 2))
                 c["xs"].append(min(1.0, max(0.0, sum(q.x for q in vis) / len(vis))))
+    # Props over five moments: something passing through (a train below the
+    # deck) can miss the start, middle and end alone.
+    for fr in sorted({f0 + (f1 - f0) * k // 4 for k in range(5)}):
+        scn.frame_set(fr)
         for p_ in SETD.get("props") or []:
             ob = bpy.data.objects.get(f"prop_{p_.get('id')}")
-            if not ob:
-                continue
-            q = world_to_camera_view(scn, cam, ob.matrix_world.translation)
-            if q.z > 0 and 0 <= q.x <= 1 and 0 <= q.y <= 1:
+            if ob and p_.get("id") not in props and _prop_in_view(ob):
                 props[p_.get("id")] = True
     names = {c.get("id"): c for c in (S.get("characters") or [])}
     # Second by second (cap 40 samples): who and which moving vehicle is in
@@ -5787,6 +5904,7 @@ def in_frame(cam, f0, f1):
     return {
         "timeline": timeline,
         "bodySnaps": body_snaps(f0, f1),
+        "motion": motion(f0, f1),
         "characters": [{"id": cid, "name": (names.get(cid) or {}).get("name") or cid,
                         "characterId": (names.get(cid) or {}).get("characterId"),
                         "share": v["share"], "x": round(sum(v["xs"]) / len(v["xs"]), 2),

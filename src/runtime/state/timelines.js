@@ -670,6 +670,38 @@ async function _mirrorToMediaLibrary(filePath, state) {
   }
 }
 
+// ── Last canvas ──────────────────────────────────────────────────────
+// The canvas (width / height / fps) of the last timeline saved with one, in
+// any project: a new story's timeline starts with it, else 16:9 1920x1080.
+const _LAST_CANVAS = path.join(os.homedir(), '.koi', 'last-canvas.json');
+
+export function rememberCanvas(settings) {
+  // The GUI writes projectWidth/Height, the renderer reads width/height.
+  const w = Number(settings?.projectWidth ?? settings?.width), h = Number(settings?.projectHeight ?? settings?.height);
+  if (!(w > 0 && h > 0)) return;
+  const fps = Number(settings?.fps);
+  try {
+    const prev = lastCanvas();
+    if (prev.width === w && prev.height === h && (!(fps > 0) || prev.fps === fps)) return;
+    fs.mkdirSync(path.dirname(_LAST_CANVAS), { recursive: true });
+    fs.writeFileSync(_LAST_CANVAS, JSON.stringify({ width: w, height: h, ...(fps > 0 ? { fps } : {}) }));
+  } catch { /* best-effort */ }
+}
+
+/** The canvas a new timeline starts with, in both conventions (GUI and renderer). */
+export function lastCanvas() {
+  let c = { width: 1920, height: 1080 };
+  try {
+    const saved = JSON.parse(fs.readFileSync(_LAST_CANVAS, 'utf8'));
+    if (Number(saved?.width) > 0 && Number(saved?.height) > 0) c = saved;
+  } catch { /* none yet: 16:9 */ }
+  // Delivery size: the long side at 1920 (a 3D preview size is only a shape).
+  const k = 1920 / Math.max(c.width, c.height);
+  const even = (v) => Math.round((v * k) / 2) * 2;
+  const width = even(c.width), height = even(c.height);
+  return { ...c, width, height, projectWidth: width, projectHeight: height };
+}
+
 // ── Public API ───────────────────────────────────────────────────────
 
 /**

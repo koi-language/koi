@@ -21,7 +21,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { listScenes, readScene, writeScene, storyboardPath, renderDir, renderScene, livePath, isLivePath, sceneDurationMs, relayShots } from './_store.js';
-import { createTimeline, getTimeline, lockedClips, updateTimeline } from '../../state/timelines.js';
+import { createTimeline, getTimeline, lastCanvas, lockedClips, updateTimeline } from '../../state/timelines.js';
 import { stampSources } from './_previz-sync.js';
 import { channel } from '../../io/channel.js';
 
@@ -125,21 +125,33 @@ export function ensureStoryTimeline(storyboardId, { create = true } = {}) {
   const items = _scriptOrder(sb);
   let id = findStoryTimeline(storyboardId);
   if (!id) {
-    if (!create || !items.length) return { timelineId: null, changed: false };
-    const first = items[0].scene;
+    // A story with no 3D shot yet still gets its (empty) montage: the visor
+    // shows the timeline and the stage from the start.
+    if (!create) return { timelineId: null, changed: false };
+    const first = items[0]?.scene || {};
     const [w, h] = [first.resolution?.width, first.resolution?.height];
     const k = w && h ? 1920 / Math.max(w, h) : 1;
     const even = (v) => Math.round((v * k) / 2) * 2;
+    // No 3D shot to take the shape from: the last canvas used, else 16:9.
+    const canvas = w && h
+      ? { fps: first.fps, width: even(w), height: even(h), projectWidth: even(w), projectHeight: even(h) }
+      : lastCanvas();
     id = createTimeline({
       name: sb.name || 'Storyboard',
       storyboardId,
       role: 'storyboard',
       summary: `Montage of the storyboard "${sb.name || storyboardId}": every 3D shot in script order`,
-      settings: { videoTracks: 2, audioTracks: 2, ...(w && h ? { fps: first.fps, width: even(w), height: even(h) } : {}) },
+      settings: { videoTracks: 2, audioTracks: 2, ...canvas },
     }).id;
   }
   const tl = getTimeline(id);
   if (!tl) return { timelineId: null, changed: false };
+  // A montage made without a canvas (empty story, older build): give it one.
+  const st = tl.settings || {};
+  if (!((st.projectWidth ?? st.width) > 0 && (st.projectHeight ?? st.height) > 0)) {
+    tl.settings = { ...(tl.settings || {}), ...lastCanvas() };
+    updateTimeline(id, tl);
+  }
   const old = new Map();
   for (const c of (tl.clips || []).filter(_managed)) for (const k of _keys(c)) if (!old.has(k)) old.set(k, c);
   const others = (tl.clips || []).filter((c) => !_managed(c));

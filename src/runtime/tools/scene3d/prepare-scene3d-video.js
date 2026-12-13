@@ -125,6 +125,7 @@ function _objectRefs(scene, bakes, sb) {
   const props = new Map(((scene.set && scene.set.props) || []).map((p) => [p.id, p]));
   const seen = new Set();
   for (const b of bakes) {
+    for (const id of bakeInFrame(b)?.props || []) if (props.has(id)) seen.add(id);
     for (const smp of bakeInFrame(b)?.timeline || []) {
       for (const e of smp.seen || []) {
         if (e.off) continue;
@@ -272,6 +273,30 @@ function _inFrameTimeline(bake, scene, key, takeOffsetMs, fromMs, lenMs) {
   }
   if (out.length) out[out.length - 1].toSec = Math.round(takeOffsetMs + lenMs) / 1000;
   return out.map(({ sig, ...r }) => r);
+}
+
+/** How each body moves over the shot, measured in the 3D (against what it
+ *  stands on): [{ who, state: moving|tumbling|still, fromSec, toSec, share,
+ *  speed?, turns? }] in take seconds. The take's action keeps this pace. */
+function _motion(bake, key, takeOffsetMs, fromMs, lenMs) {
+  const m = bakeInFrame(bake)?.motion;
+  if (!Array.isArray(m) || !m.length) return undefined;
+  const name = (id) => key.find((k) => k.id === id)?.name || id;
+  const out = [];
+  for (const r of m) {
+    const a = Math.max(0, r.fromMs - fromMs), b = Math.min(lenMs, r.toMs - fromMs);
+    if (b - a < 100) continue;
+    out.push({
+      who: name(r.character),
+      state: r.state,
+      fromSec: Math.round(takeOffsetMs + a) / 1000,
+      toSec: Math.round(takeOffsetMs + b) / 1000,
+      share: Math.round(((b - a) / lenMs) * 100) / 100,
+      ...(r.speed != null ? { speed: r.speed } : {}),
+      ...(r.turns != null ? { turns: r.turns } : {}),
+    });
+  }
+  return out.length ? out : undefined;
 }
 
 function _script(sbScene, sbShot) {
@@ -472,6 +497,7 @@ export default {
       const shots = g.map((x, i) => {
         const onScreen = _onScreen(parts[i], castKey);
         const inFrameTimeline = _inFrameTimeline(parts[i], scene, castKey, at, x.from, x.clip.durationMs);
+        const motion = _motion(parts[i], castKey, at, x.from, x.clip.durationMs);
         const s = {
           n: i + 1,
           clipId: x.clip.id,
@@ -483,6 +509,7 @@ export default {
           // What the reference ACTUALLY shows: wins over the script's words.
           ...(onScreen ? { onScreen } : {}),
           ...(inFrameTimeline ? { inFrameTimeline } : {}),
+          ...(motion ? { motion } : {}),
           script: x.sbShot ? _script(x.sbScene, x.sbShot) : null,
           ...(!isLivePath(x.clip.path) ? { currentRealVideo: x.clip.path } : {}),
         };
@@ -563,7 +590,14 @@ export default {
         'tell them the 3D camera must frame it first. Say each figure\'s view EXACTLY as `inFrameTimeline` gives it (front / ' +
         'three-quarter front / side / three-quarter from behind / behind, and which of its sides): asking for a view the ' +
         'reference\'s camera does not have (e.g. "his face, sun full on it" while it shows the back of his head) makes the ' +
-        'model CUT to get it. Write every change of framing inside a shot as the camera MOVING there, never as a new shot. Spend the words on WHO and WHAT things look like (cast, cars, place, light, sound) and on the ACTING: per shot, ' +
+        'model CUT to get it. Write every change of framing inside a shot as the camera MOVING there, never as a new shot. ' +
+        'PACE = each shot\'s `motion` (measured in the 3D, against what each body stands on: a body lying on a moving ' +
+        'train is still). The action keeps EXACTLY that pace and nothing more: each stretch takes the share of the shot ' +
+        'it has there, said without time marks ("a short run", "two quick rolls", "then, for the whole second half of ' +
+        'the shot, he lies completely still"); a `tumbling` stretch is as many rolls as its `turns`, never more; a ' +
+        '`still` stretch is stillness: say the body comes to rest and does NOT move again (no more rolling, sliding, ' +
+        'getting up) for that part of the shot, a final one until the shot ends. Never add motion the 3D does not have, ' +
+        'never stretch a beat past where the 3D ends it: the script\'s words give the manner, `motion` gives the amount. Spend the words on WHO and WHAT things look like (cast, cars, place, light, sound) and on the ACTING: per shot, ' +
         'body language, gestures, expression and the manner of each movement, invented from the script and the beat\'s ' +
         'emotion, never read off the grey figure; do not re-describe the camera or paths the video already carries. SCREEN POSITIONS come from each shot\'s ' +
         '`onScreen` (read off the 3D: who is left / centre / right), NEVER from the script\'s words when they disagree — ' +

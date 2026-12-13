@@ -1751,6 +1751,8 @@ export async function saveGeneratedAudio(filePath, generationParams, llmProvider
  * @param {import('../llm/llm-provider.js').LLMProvider} [llmProvider]
  */
 export async function saveTimelineEntry(filePath, timeline, llmProvider, opts = {}) {
+  // Every timeline save (engine or GUI) passes here: remember its canvas.
+  try { (await import('./timelines.js')).rememberCanvas(timeline?.settings); } catch { /* best-effort */ }
   const lib = MediaLibrary.global();
   const name = timeline?.name || path.basename(filePath, '.json');
   const clipCount = Array.isArray(timeline?.clips) ? timeline.clips.length : 0;

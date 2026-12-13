@@ -612,6 +612,9 @@ export async function bakeStill(sceneId, shotId, ms, { width, height } = {}) {
 // Bump when the figure's geometry changes: a take's reference is then re-baked.
 // Not part of shotHash, or every generated take would read as out of date.
 const FIGURE_LOOK = 2;
+// Bump when what the bake's .inframe.json reports changes (v2: props in frame
+// by their whole volume): the reference is then re-baked with it.
+const INFRAME_VERSION = 2;
 
 export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height, maxQuality = false, flatSurfaces = false } = {}) {
   const scene = readScene(sceneId);
@@ -622,7 +625,7 @@ export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height,
   fs.mkdirSync(dir, { recursive: true });
   const w = width ? Math.round(width / 2) * 2 : 0;
   const h = height ? Math.round(height / 2) * 2 : 0;
-  const key = crypto.createHash('sha1').update(JSON.stringify([FIGURE_LOOK, shotHash(scene, sh, st), fromMs, toMs, w, h, maxQuality, flatSurfaces])).digest('hex').slice(0, 10);
+  const key = crypto.createHash('sha1').update(JSON.stringify([FIGURE_LOOK, INFRAME_VERSION, shotHash(scene, sh, st), fromMs, toMs, w, h, maxQuality, flatSurfaces])).digest('hex').slice(0, 10);
   const out = path.join(dir, `${sh.id}-${key}-bake-${Math.round(fromMs)}-${Math.round(toMs)}.mp4`);
   // Kept beside the bake: who the camera sees and where (bakeInFrame).
   if (_exists(out) && _exists(`${out}.inframe.json`)) return out;
