@@ -1,8 +1,9 @@
 /**
  * add_story_shot3d — the timeline's "Add a video" on a story montage: a new
- * shot at the end of the story, with its own 3D straight away (a predefined
- * set: an open floor to the horizon, and one camera at eye height), laid on
- * the montage. Nothing is invented: no characters, no action; the user or
+ * shot at the end of the story, with its 3D straight away, laid on the
+ * montage. It continues the last shot's 3D (same set and cast, one more
+ * camera starting where the last one ended); a story with no 3D yet gets a
+ * predefined set (an open floor to the horizon, one camera at eye height). Nothing is invented: no characters, no action; the user or
  * the agent fills it in later. GUI-driven, hidden from the agent.
  */
 
@@ -12,6 +13,8 @@ import { ensureStoryTimeline, findStoryTimeline } from './_story-timeline.js';
 import { getTimeline, lastCanvas } from '../../state/timelines.js';
 import { readDocJson, stringifyDocJson } from '../../state/project-paths.js';
 import saveScene3d from './save-scene3d.js';
+import updateScene3d from './update-scene3d.js';
+import { listScenes, readScene } from './_store.js';
 
 const _isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 
@@ -62,8 +65,30 @@ export default {
     }
     const sceneIds = new Set(sb.scenes.map((s) => s?.id).filter(Boolean));
     const shotIds = new Set(sb.scenes.flatMap((s) => (s?.shots || []).map((x) => x?.id)).filter(Boolean));
+    // The 3D of the clip the new one follows: the last 3D clip on the
+    // montage (what the user sees right before "Add a video"), else the 3D
+    // of the story's last shot still in the montage. The new shot is one
+    // more camera in that same set (same place, same cast, the clock going on).
+    let host = null;
+    try {
+      const tl0 = getTimeline(findStoryTimeline(sbId));
+      const last3d = (tl0?.clips || [])
+        .filter((c) => c?.track === 'V1' && c.scene3d?.sceneId)
+        .sort((a, b) => (a.startMs + a.durationMs) - (b.startMs + b.durationMs))
+        .at(-1);
+      if (last3d) host = readScene(last3d.scene3d.sceneId);
+    } catch { /* no montage yet */ }
+    if (!host) {
+      const order = sb.scenes.flatMap((sc) => (sc?.shots || []).map((x) => x?.id)).filter(Boolean).reverse();
+      const scenes = listScenes().filter((m) => m.storyboard?.id === sbId).map((m) => readScene(m.id)).filter(Boolean);
+      for (const id of order) {
+        host = scenes.find((s3) => (s3.shots || []).some((x) => x?.storyboardShotId === id && x.inMontage !== false)) || null;
+        if (host) break;
+      }
+    }
     if (!sb.scenes.length) sb.scenes.push({ id: _mint('sc', sceneIds), title: '', shots: [] });
-    const sbScene = sb.scenes[sb.scenes.length - 1];
+    // The story scene of that 3D (the same place), else the last one.
+    const sbScene = (host && sb.scenes.find((sc) => sc?.id === host.storyboard?.sceneId)) || sb.scenes[sb.scenes.length - 1];
     if (!Array.isArray(sbScene.shots)) sbScene.shots = [];
     const number = sb.scenes.reduce((n, s) => n + (s?.shots?.length || 0), 0) + 1;
     const sbShot = { id: _mint('sh', shotIds), number, duration: durationMs / 1000, script: '' };
@@ -76,7 +101,31 @@ export default {
       await saveStoryboardEntry(fp, sb, null, {});
     } catch { /* the file is the record; the index catches up */ }
 
-    // 2. Its 3D: the predefined set and one camera, in the montage's shape.
+    // 2a. Its 3D, in the same set: a new camera that picks up where the
+    //     last one ended (its final pose), watching the next moment.
+    if (host) {
+      const last = [...host.shots].sort((a, b) => (a.startMs + a.durationMs) - (b.startMs + b.durationMs)).at(-1);
+      const cam = last?.camera || {};
+      const keys = Array.isArray(cam.keyframes) ? cam.keyframes : [];
+      const end = keys.length ? keys.at(-1) : cam;
+      const camera = {
+        position: end.position || cam.position || [0, -7, 1.6],
+        target: end.target || cam.target || [0, 0, 1.3],
+        lens: Number(end.lens || cam.lens) || 35,
+      };
+      const id3 = _mint('s', new Set(host.shots.map((x) => x.id)));
+      const startMs = last ? last.startMs + last.durationMs : 0;
+      const up = await updateScene3d.execute({
+        id: host.id,
+        addShots: [{ id: id3, startMs, durationMs, storyboardShotId: sbShot.id, camera }],
+      });
+      if (up?.success === false) return { success: false, error: up.error || 'add_story_shot3d: the 3D could not be updated.' };
+      const { timelineId } = ensureStoryTimeline(sbId);
+      return { success: true, storyboardShotId: sbShot.id, sceneId: host.id, shotId: id3, timelineId };
+    }
+
+    // 2b. A story with no 3D yet: the predefined set and one camera, in the
+    //     montage's shape.
     const tlId = findStoryTimeline(sbId);
     const st = (tlId && getTimeline(tlId)?.settings) || {};
     const canvas = (st.projectWidth ?? st.width) > 0 ? st : lastCanvas();

@@ -40,6 +40,13 @@ export function storyboardShotSig(sb, sc, sh) {
   return crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 12);
 }
 
+const _hasText = (v) => (Array.isArray(v) ? v.some(_hasText) : (v && typeof v === 'object' ? Object.values(v).some(_hasText) : String(v ?? '').trim() !== ''));
+
+/** No script, action or dialogue: nothing the 3D could be derived from. */
+export function _blankShot(sh) {
+  return !_hasText(sh?.script) && !_hasText(sh?.action) && !_hasText(sh?.dialogue);
+}
+
 const _IMG = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|avif)$/i;
 
 function _locationImages(locId) {
@@ -178,6 +185,12 @@ export function previzStatus(storyboardId) {
     }
   }
   for (const [shotId, { sc, sh }] of idx) {
+    // A blank shot (a fresh "Add a video", a new project's first shot) has
+    // nothing to block yet: its predefined set is the 3D until it is written.
+    if (_blankShot(sh)) {
+      status.upToDate += 1;
+      continue;
+    }
     const l = linked.get(shotId);
     if (!l) {
       status.missing.push({ storyboardSceneId: sc.id, storyboardShotId: shotId });

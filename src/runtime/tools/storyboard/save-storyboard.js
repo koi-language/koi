@@ -407,7 +407,7 @@ function _editorialDiff(existing, out) {
 // Shared with update-storyboard.js (the patch-based edit tool): same
 // validation, same normalization, same editorial diff — one formula,
 // two entry points.
-export { _validate, _normalize, _editorialDiff, _isStr, _isObj };
+export { _validate, _normalize, _editorialDiff, _isStr, _isObj, _linkRosters };
 
 // Normalize the recurring-cast roster. Preferred shape is a structured array
 // of { name, description?, sex?, age?, characterId? }; a legacy free-text string
@@ -652,7 +652,71 @@ function _normalize(sb, existing) {
   };
   if (continuity) out.continuity = continuity;
   if (rootRefs) out.references = rootRefs;
+  _linkRosters(out, existing);
   return out;
+}
+
+function _readCard(kind, id) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(docDir(kind), `${path.basename(id)}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function _cardsByName(kind) {
+  const out = new Map();
+  try {
+    for (const f of fs.readdirSync(docDir(kind))) {
+      if (!f.endsWith('.json')) continue;
+      const c = _readCard(kind, f.slice(0, -5));
+      const n = _isStr(c?.name) ? c.name.trim().toLowerCase() : '';
+      if (n && _isStr(c.id) && !out.has(n)) out.set(n, c.id);
+    }
+  } catch { /* no cards yet */ }
+  return out;
+}
+
+// A rewrite of the rosters must never cut a member loose from its card (the
+// References page shows the card's photos through these links):
+//   - a cast member without characterId keeps the one it had under the same
+//     name, else takes the project card with that exact name;
+//   - every set a scene points at (scene.locationIds) is on the set roster.
+function _linkRosters(out, existing) {
+  const key = (n) => (_isStr(n) ? n.trim().toLowerCase() : '');
+  if (Array.isArray(out.characters) && out.characters.some((c) => !c.characterId)) {
+    const before = new Map();
+    for (const c of Array.isArray(existing?.characters) ? existing.characters : []) {
+      if (_isObj(c) && _isStr(c.characterId) && c.characterId.trim() && key(c.name)) before.set(key(c.name), c.characterId.trim());
+    }
+    const taken = new Set(out.characters.map((c) => c.characterId).filter(Boolean));
+    let cards = null;
+    for (const c of out.characters) {
+      if (c.characterId) continue;
+      let id = before.get(key(c.name));
+      if (!id) id = (cards ??= _cardsByName('characters')).get(key(c.name));
+      if (id && !taken.has(id)) {
+        c.characterId = id;
+        taken.add(id);
+      }
+    }
+  }
+  const used = [];
+  for (const sc of out.scenes || []) {
+    for (const id of Array.isArray(sc?.locationIds) ? sc.locationIds : []) if (_isStr(id) && id.trim() && !used.includes(id.trim())) used.push(id.trim());
+  }
+  if (used.length) {
+    const locs = Array.isArray(out.locations) ? out.locations : [];
+    for (const id of used) {
+      if (locs.some((l) => l.locationId === id)) continue;
+      const card = _readCard('locations', id);
+      if (!card) continue;
+      const free = locs.find((l) => !l.locationId && key(l.name) === key(card.name));
+      if (free) free.locationId = id;
+      else locs.push({ name: _isStr(card.name) && card.name.trim() ? card.name.trim() : id, locationId: id });
+    }
+    if (locs.length) out.locations = locs;
+  }
 }
 
 export default {

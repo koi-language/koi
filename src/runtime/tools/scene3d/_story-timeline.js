@@ -479,10 +479,14 @@ export function applyStoryTimelineEdits(tl) {
   // brings it back. A save racing a fresh re-lay (the GUI still holding the
   // old clips) is not a deletion.
   const laid = _readLaid(tl.id);
-  const removed = Date.now() - laid.at < 5000 ? [] : (() => {
-    const now = new Set(clips.flatMap(_keys));
-    return laid.keys.filter((k) => !now.has(k));
-  })();
+  // The GUI says which disk version its clips came from: one older than the
+  // last re-lay never saw the clips that re-lay added (a shot just added),
+  // so their absence is not a deletion either; they are laid back below.
+  const base = Number(tl.baseMtimeMs);
+  const staleBase = Number.isFinite(base) && base > 0 && base < laid.at - 1000;
+  const now = new Set(clips.flatMap(_keys));
+  const missing = laid.keys.filter((k) => !now.has(k));
+  const removed = Date.now() - laid.at < 5000 || staleBase ? [] : missing;
   const scenes = new Map();
   const sceneOf = (sid) => {
     if (!scenes.has(sid)) {
@@ -593,6 +597,9 @@ export function applyStoryTimelineEdits(tl) {
     done.scenes.push(sid);
     renderScene(e.s, { shotIds: [...e.touched] })
       .catch((err) => channel.log('scene3d', `re-render after montage edit ${sid}: ${err.message}`));
+  }
+  if (staleBase && missing.length) {
+    try { ensureStoryTimeline(tl.storyboardId); } catch (e) { channel.log('scene3d', `montage re-lay ${tl.id}: ${e.message}`); }
   }
   return done;
 }
