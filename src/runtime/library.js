@@ -11,6 +11,11 @@
  * reported through `onEvent`. Calls are independent: the same agent can be
  * called several times at once.
  *
+ * A call can belong to a SESSION (`options.session`): the agent then starts from that session's earlier turns (what
+ * came in, what it did and how it went, what it answered) and the call adds its own turn when it ends. The caller
+ * keeps the session where it wants (`load` / `save`), one per person it talks to; with `dir`, that folder is also the
+ * session's own memory vault (add_memory / recall_memory). See ./agent/call-session.js.
+ *
  * Model access is the usual configuration: KOI_API_URL + KOI_API_KEY (the Koi
  * API, needed for image, video and audio), or the providers' own keys for chat.
  */
@@ -19,6 +24,8 @@ import { Channel, runWithChannel } from './io/channel.js';
 import {
   runWithCallLimits, KoiCallError, KoiStepLimitError, KoiTimeoutError, KoiAbortError,
 } from './agent/call-limits.js';
+import { turnOf, withTurn } from './agent/call-session.js';
+import { mkdirSync } from 'node:fs';
 
 export { KoiCallError, KoiStepLimitError, KoiTimeoutError, KoiAbortError };
 
@@ -129,6 +136,13 @@ function _isGiveUp(result, agentName) {
  * @param {boolean} [options.autoApprove] approve shell, file-write and media-cost permissions (default: deny)
  * @param {(event: object) => void} [options.onEvent]   progress, actions, output, questions
  * @param {(question: object) => any} [options.onQuestion] answer the agent; return null for the default
+ * @param {object} [options.session]     the session this call belongs to (one per person the caller talks to)
+ * @param {string} options.session.id    who it is, as the CALLER verified it (never taken from the message)
+ * @param {string} [options.session.input]  what came in, as the turn will remember it (default: the args)
+ * @param {() => any} [options.session.load]  the session's saved state, or null for a new one
+ * @param {(state: object) => any} [options.session.save]  keep the state with this call's turn added
+ * @param {string} [options.session.dir]  a folder of this session alone: its memory vault
+ * @param {number} [options.session.maxTurns]  how many turns to keep (all, when not set)
  */
 export async function callAgent(agent, event, args = {}, options = {}) {
   const { timeoutMs, signal, maxSteps, autoApprove = false, onEvent = null, onQuestion = null } = options;
@@ -151,7 +165,8 @@ export async function callAgent(agent, event, args = {}, options = {}) {
 
   const channel = new HeadlessChannel({ agentName: agent.name, onEvent, onQuestion });
   const answerParent = (question) => channel.ask({ kind: 'text', question: plain(question) });
-  const limits = { maxSteps: maxSteps || null, autoApprove: !!autoApprove };
+  const cs = await _openSession(agent, args, options.session);
+  const limits = { maxSteps: maxSteps || null, autoApprove: !!autoApprove, session: cs };
 
   const work = runWithCallLimits(limits, () =>
     runWithChannel(channel, () => agent.handle(event, args ?? {}, true, answerParent)),
@@ -179,15 +194,41 @@ export async function callAgent(agent, event, args = {}, options = {}) {
     }));
   }
 
+  let result, failure = null;
   try {
-    const result = await Promise.race([work, ...stops]);
+    result = await Promise.race([work, ...stops]);
     if (_isGiveUp(result, agent.name)) {
       throw new KoiCallError(result.error, 'KOI_AGENT_FAILED', { agentName: agent.name, event });
     }
     return result;
+  } catch (e) {
+    failure = e;
+    throw e;
   } finally {
+    // the turn is kept even when the call failed: what was already done must not be done again
+    if (cs) await _saveSession(cs, options.session, failure ? { failed: String(failure.message || failure) } : result, channel);
     for (const c of cleanups) c();
     work.catch(() => {}); // a call abandoned on timeout/abort must not surface as an unhandled rejection
+  }
+}
+
+async function _openSession(agent, args, opt) {
+  if (!opt) return null;
+  if (!opt.id || typeof opt.id !== 'string') throw new KoiCallError('callAgent: options.session needs an id.', 'KOI_BAD_SESSION');
+  const state = typeof opt.load === 'function' ? await opt.load() : null;
+  if (opt.dir) mkdirSync(opt.dir, { recursive: true });
+  let input = opt.input;
+  if (input == null) { try { input = JSON.stringify(args); } catch { input = String(args); } }
+  return { id: opt.id, dir: opt.dir || null, input, state: state || null, agent, claimed: false, run: null };
+}
+
+async function _saveSession(cs, opt, result, channel) {
+  const turn = turnOf(cs, result);
+  if (!turn || typeof opt.save !== 'function') return;
+  try {
+    await opt.save(withTurn(cs.state, cs.id, turn, opt.maxTurns));
+  } catch (e) {
+    channel.log?.('session', `the session ${cs.id} could not be saved: ${e?.message || e}`);
   }
 }
 

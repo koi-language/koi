@@ -181,11 +181,24 @@ const orders = await OrderClerk.processInbox(
     autoApprove: false,          // shell / file writes / paid media denied unless true
     onEvent: (e) => {},          // progress, action, output, status, question, answer, log
     onQuestion: (q) => null,     // answer the agent, or null: it decides on its own
+    session: {                   // optional: one memory per person (below)
+      id: `whatsapp:${number}`,  // verified by the caller, never read from the message
+      input: text,               // what came in (default: the args)
+      load: () => store.get(id), // saved state or null
+      save: (st) => store.put(id, st), // gets the state with this call's turn added
+      dir: sessionFolder,        // optional: the session's own memory vault (add_memory / recall_memory)
+      maxTurns: 40,              // optional: turns kept (all when unset)
+    },
   },
 );
 ```
 
-Other error codes: `KOI_AGENT_FAILED` (gave up), `KOI_NO_PROVIDER` (no model key). A call never prints and never
+A call starts clean. With `session`, the called agent (not its delegates) starts from the person's earlier turns,
+each `{ at, input, did: ["call_mcp {…} → ok: …", "… → FAILED: …"], said }`, and the call saves its own turn when it
+ends, also on failure. Koi stores nothing: `load`/`save` are yours. Run one session's calls one at a time; different
+sessions run in parallel, each with its own vault when `dir` is set. Error `KOI_BAD_SESSION`: no `id`.
+
+Other error codes: `KOI_AGENT_FAILED` (gave up), `KOI_NO_PROVIDER` (no model key), `KOI_BAD_SESSION` (a session with no id). A call never prints and never
 reads stdin. Calls are independent and can run in parallel.
 
 ## Rules of thumb

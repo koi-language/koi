@@ -20,6 +20,15 @@ export function getCallLimits() {
   return _storage.getStore() ?? null;
 }
 
+/**
+ * The session of the library call running in this async context (see ../library.js, `options.session`), or null.
+ * It carries the caller's session id, its folder (the RMH memory vault of that session) and, while the call runs,
+ * what the top agent did, so the call can save it as one more turn of the session.
+ */
+export function getCallSession() {
+  return _storage.getStore()?.session ?? null;
+}
+
 /** Base class of every error a library call rejects with. */
 export class KoiCallError extends Error {
   constructor(message, code, details = {}) {

@@ -17,6 +17,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { getCallSession } from '../../agent/call-limits.js';
 
 /**
  * Emitter that fires an `event` event for each appended log entry.
@@ -117,6 +118,9 @@ export async function flush() {
  * @returns {Promise<string>} The id of the appended event.
  */
 export async function append(type, actor, payload = {}, opts = {}) {
+  // One log per process. A library call with a session of its own never writes into it: what one person said
+  // must not land in a log another person's session can read.
+  if (getCallSession()?.dir) return '__session__';
   if (!_logPath) {
     // Boot phase: writer not yet configured. Drop silently — caller should
     // wait for init(). We return a stub id so call sites aren't disrupted.

@@ -267,7 +267,7 @@ function _cleanBufferForSerialize(buffer) {
  * nothing user-facing (queue_add, task_list, delegate, …) return
  * null so the caller drops it entirely.
  */
-function _extractAssistantVisible(text) {
+export function _extractAssistantVisible(text) {
   // Fast path — not JSON-shaped.
   if (text.charAt(0) !== '{' && text.charAt(0) !== '[') return text;
   let parsed;

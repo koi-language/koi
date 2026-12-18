@@ -97,7 +97,8 @@ agent Analyst : Clerk {
   chooses one per step (see [Models](09-models.md)).
 - **`amnesia = true`**: the agent forgets the conversation after each turn. It matters for an agent that
   talks to a user over several turns (`koi run`); a call from TypeScript, or a delegation from another agent,
-  always starts from a clean conversation anyway.
+  always starts from a clean conversation anyway. To give a call from TypeScript a memory, one per person it talks
+  to, pass a `session` (see [TypeScript](08-typescript.md#sessions-one-memory-per-person)).
 - **`state { ... }`**: values the agent keeps, readable in playbooks as `{{state.attempts}}`.
 
 Next: [Prompts](03-prompts.md).
