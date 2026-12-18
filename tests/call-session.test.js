@@ -20,6 +20,7 @@ const cs = {
       { action: { intent: 'get_mcp_tool_info', mcp: 'easycrm' }, result: {} },
       { action: { intent: 'call_mcp', mcp: 'easycrm', tool: 'save', input: { type: 'contact', name: 'Ana' } }, result: { id: 7 } },
       { action: { intent: 'call_mcp', mcp: 'factory', tool: 'calendar' }, result: null, error: { message: 'timeout' } },
+      { action: { intent: 'print', message: 'Contactos creados.' }, result: { success: true } },
     ] },
   },
 };
@@ -31,7 +32,7 @@ assert.match(turn.did[1], /calendar.*→ FAILED: timeout/);
 assert.equal(turn.said, 'Contactos creados.');
 
 // the answer falls back to what the call returned when nothing was printed
-cs.run.contextMemory._buffer = [];
+cs.run.session.actionHistory = cs.run.session.actionHistory.filter((e) => e.action.intent !== 'print');
 assert.equal(turnOf(cs, { reply: 'hola' }).said, '{"reply":"hola"}');
 assert.equal(turnOf({ input: 'x' }, null), null, 'a call that never started records nothing');
 

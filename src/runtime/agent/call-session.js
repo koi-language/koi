@@ -14,12 +14,10 @@
  * never read while another person's call runs.
  */
 
-import { _extractAssistantVisible } from '../state/context-memory.js';
-
 /** Actions that say nothing about what was done for the person: left out of a turn. */
 const QUIET = new Set([
   'print', 'printCompact', 'show_result', 'prompt_user', 'prompt_form', 'return', 'update_state', 'get_tool_info',
-  'get_mcp_tool_info', 'task_list', 'queue_add', '_llm_error', 'think',
+  'get_mcp_tool_info', 'task_list', 'queue_add', '_llm_error', 'think', 'phase_done',
 ]);
 
 const clip = (text, n) => {
@@ -58,12 +56,19 @@ function actionLine(entry) {
 export function turnOf(cs, result) {
   const run = cs?.run;
   if (!run) return null;
-  const did = (run.session?.actionHistory || []).map(actionLine).filter(Boolean);
-  const said = (run.contextMemory?._buffer || [])
-    .slice(run.bufferStart)
-    .filter((m) => m.role === 'assistant' && typeof m.content === 'string')
-    .map((m) => _extractAssistantVisible(m.content.trim()))
-    .filter(Boolean)
+  const history = run.session?.actionHistory || [];
+  const did = history.map(actionLine).filter(Boolean);
+  // what it answered: the messages it showed, read from its parsed actions (the model writes them as JSON or YAML)
+  const said = history
+    .map((e) => e?.action || {})
+    .flatMap((a) => {
+      const intent = a.intent || a.type || '';
+      if (intent === 'print' || intent === 'printCompact' || intent === 'show_result') return [a.message || a.text];
+      if (intent === 'prompt_user' || intent === 'prompt_form') return [a.message, a.question];
+      return [];
+    })
+    .filter((t) => typeof t === 'string' && t.trim())
+    .map((t) => t.trim())
     .join('\n\n');
   return {
     at: new Date().toISOString(),
