@@ -4,7 +4,9 @@
  * purpose. Each shot is a camera over a stretch of that clock, and which stretch
  * follows from the montage: story order + durations, one after the other. So
  * reordering, removing or resizing clips changes what is looked at from where,
- * never what happens, and the film cannot go back in time.
+ * never what happens, and the film cannot go back in time. The action is
+ * continuous (user: "la acción siempre es continua; un clip solo es una
+ * cámara dentro de ese plano con una duración").
  */
 
 function _inOrder(scene, storyOrder) {

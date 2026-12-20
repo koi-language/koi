@@ -42,6 +42,13 @@ export default {
       storyboardId: { type: 'string' },
       durationMs: { type: 'number' },
       ifEmpty: { type: 'boolean' },
+      // The story's Explorer: a NEW sequence (its own place, so its own open
+      // floor) at the end, named so; or one more shot in a given sequence.
+      newSceneTitle: { type: 'string' },
+      storyboardSceneId: { type: 'string' },
+      // With newSceneTitle: the story sequence (a group of scenes, the
+      // story's `sequences`) the new scene joins, placed after its last scene.
+      sequenceId: { type: 'string' },
     },
     required: ['storyboardId'],
   },
@@ -70,7 +77,24 @@ export default {
     // of the story's last shot still in the montage. The new shot is one
     // more camera in that same set (same place, same cast, the clock going on).
     let host = null;
-    try {
+    const newTitle = typeof params.newSceneTitle === 'string' ? params.newSceneTitle.trim() : '';
+    const inScene = !newTitle && typeof params.storyboardSceneId === 'string'
+      ? sb.scenes.find((sc) => sc?.id === params.storyboardSceneId) || null
+      : null;
+    if (params.storyboardSceneId && !newTitle && !inScene) {
+      return { success: false, error: `add_story_shot3d: no sequence "${params.storyboardSceneId}" in the story.` };
+    }
+    if (newTitle) {
+      // A new sequence is a new place: no host, the predefined set (2b).
+    } else if (inScene) {
+      // That sequence's 3D: the scene its last shot in the montage plays in.
+      const ids = new Set((inScene.shots || []).map((x) => x?.id).filter(Boolean));
+      const scenes = listScenes().filter((m) => m.storyboard?.id === sbId).map((m) => readScene(m.id)).filter(Boolean);
+      host = scenes.find((s3) => s3.storyboard?.sceneId === inScene.id
+          && (s3.shots || []).some((x) => ids.has(x?.storyboardShotId) && x.inMontage !== false))
+        || scenes.find((s3) => (s3.shots || []).some((x) => ids.has(x?.storyboardShotId) && x.inMontage !== false))
+        || null;
+    } else try {
       const tl0 = getTimeline(findStoryTimeline(sbId));
       const last3d = (tl0?.clips || [])
         .filter((c) => c?.track === 'V1' && c.scene3d?.sceneId)
@@ -78,7 +102,7 @@ export default {
         .at(-1);
       if (last3d) host = readScene(last3d.scene3d.sceneId);
     } catch { /* no montage yet */ }
-    if (!host) {
+    if (!host && !newTitle && !inScene) {
       const order = sb.scenes.flatMap((sc) => (sc?.shots || []).map((x) => x?.id)).filter(Boolean).reverse();
       const scenes = listScenes().filter((m) => m.storyboard?.id === sbId).map((m) => readScene(m.id)).filter(Boolean);
       for (const id of order) {
@@ -86,13 +110,39 @@ export default {
         if (host) break;
       }
     }
-    if (!sb.scenes.length) sb.scenes.push({ id: _mint('sc', sceneIds), title: '', shots: [] });
-    // The story scene of that 3D (the same place), else the last one.
-    const sbScene = (host && sb.scenes.find((sc) => sc?.id === host.storyboard?.sceneId)) || sb.scenes[sb.scenes.length - 1];
+    if (newTitle) {
+      const fresh = { id: _mint('sc', sceneIds), title: newTitle, shots: [] };
+      const seq = typeof params.sequenceId === 'string' && Array.isArray(sb.sequences)
+        ? sb.sequences.find((q) => q?.id === params.sequenceId) : null;
+      if (seq) {
+        if (!Array.isArray(seq.sceneIds)) seq.sceneIds = [];
+        const mine = new Set(seq.sceneIds);
+        let at = -1;
+        sb.scenes.forEach((sc, i) => { if (mine.has(sc?.id)) at = i; });
+        if (at < 0) {
+          // An empty sequence: after the last scene of the sequences before it.
+          const before = new Set(sb.sequences.slice(0, sb.sequences.indexOf(seq)).flatMap((q) => q?.sceneIds || []));
+          sb.scenes.forEach((sc, i) => { if (before.has(sc?.id)) at = i; });
+        }
+        sb.scenes.splice(at + 1, 0, fresh);
+        seq.sceneIds.push(fresh.id);
+      } else {
+        sb.scenes.push(fresh);
+      }
+    }
+    else if (!sb.scenes.length) sb.scenes.push({ id: _mint('sc', sceneIds), title: '', shots: [] });
+    // The sequence asked for, else the story scene of that 3D (the same
+    // place), else the last one.
+    const sbScene = newTitle ? sb.scenes.find((sc) => sc?.title === newTitle && !(sc.shots || []).length && !sceneIds.has(sc.id))
+      : inScene || (host && sb.scenes.find((sc) => sc?.id === host.storyboard?.sceneId)) || sb.scenes[sb.scenes.length - 1];
     if (!Array.isArray(sbScene.shots)) sbScene.shots = [];
-    const number = sb.scenes.reduce((n, s) => n + (s?.shots?.length || 0), 0) + 1;
-    const sbShot = { id: _mint('sh', shotIds), number, duration: durationMs / 1000, script: '' };
+    const sbShot = { id: _mint('sh', shotIds), number: 0, duration: durationMs / 1000, script: '' };
     sbScene.shots.push(sbShot);
+    // Numbers run across the whole story, in order: a shot added to an
+    // earlier sequence moves the later ones up by one.
+    let n = 0;
+    for (const sc of sb.scenes) for (const x of sc?.shots || []) if (x && typeof x === 'object') x.number = ++n;
+    const number = sbShot.number;
     const tmp = `${fp}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmp, stringifyDocJson(sb, fp) + '\n', 'utf8');
     fs.renameSync(tmp, fp);
@@ -132,7 +182,7 @@ export default {
     const w = Number(canvas.projectWidth ?? canvas.width) || 1920;
     const h = Number(canvas.projectHeight ?? canvas.height) || 1080;
     const scene = {
-      name: `${sb.name || 'Story'} · ${number}`,
+      name: newTitle || `${sb.name || 'Story'} · ${number}`,
       storyboard: { id: sbId, sceneId: sbScene.id },
       // The montage's shape, as the nearest 3D aspect (the 3D picks its own
       // preview size from it).

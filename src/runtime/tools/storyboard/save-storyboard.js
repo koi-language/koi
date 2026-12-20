@@ -170,6 +170,11 @@ function _validate(sb) {
       return '"continuity" (when provided) must be an array of strings — the CONTINUITY LOCK rules: absolute story-wide invariants every panel must obey and never contradict (e.g. "The Pepsi button stays mounted high, above the child\'s reach", "Never make the child taller or lower the button", "The cans he stacks to climb must stay intact — never crushed"). Each rule is injected verbatim into every shot\'s render prompt.';
     }
   }
+  if (sb.sequences !== undefined && sb.sequences !== null) {
+    if (!Array.isArray(sb.sequences) || sb.sequences.some((q) => !_isObj(q) || !_isStr(q.id) || !Array.isArray(q.sceneIds))) {
+      return '"sequences" (when provided) must be an array of { id, title, sceneIds: [scene ids] }: the story\'s sequences, each a group of consecutive scenes with one common purpose, in story order.';
+    }
+  }
   if (sb.references !== undefined) {
     if (!Array.isArray(sb.references) || sb.references.some((s) => !_isStr(s))) {
       return '"references" (when provided) must be an array of strings (each entry is an `@handle` or absolute file path).';
@@ -653,6 +658,20 @@ function _normalize(sb, existing) {
   if (continuity) out.continuity = continuity;
   if (rootRefs) out.references = rootRefs;
   _linkRosters(out, existing);
+  // Sequences: groups of scenes. Given ones win; otherwise the ones already
+  // on disk are kept (a restructure that does not mention them must not
+  // lose them). Scenes no longer in the story drop out of them.
+  {
+    const src = Array.isArray(sb.sequences) ? sb.sequences
+      : (Array.isArray(existing?.sequences) ? existing.sequences : null);
+    const have = new Set(out.scenes.map((sc) => sc.id));
+    const seqs = (src || []).filter(_isObj).map((q) => ({
+      id: String(q.id),
+      title: _isStr(q.title) ? q.title : '',
+      sceneIds: (Array.isArray(q.sceneIds) ? q.sceneIds : []).filter((x) => have.has(x)),
+    }));
+    if (seqs.length) out.sequences = seqs;
+  }
   return out;
 }
 

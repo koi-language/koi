@@ -17,6 +17,7 @@ import { readModel, writeModel, modelStamps } from './_models.js';
 import { projectRoot } from '../../state/doc-root.js';
 import { readObject } from '../../state/object-registry.js';
 import { readLocation } from '../../state/location-registry.js';
+import { readCharacter } from '../../state/character-registry.js';
 import { readDocJson } from '../../state/project-paths.js';
 
 function _storyScene(scene) {
@@ -80,6 +81,23 @@ export function applyCardModels(scene) {
       const entry = roster.find((o) => typeof o?.name === 'string' && o.name.toLowerCase() === p.object.toLowerCase());
       const m = entry?.objectId ? _usable(readObject(entry.objectId)?.model) : null;
       if (m && p.model !== m) { p.model = m; changed = true; }
+    }
+  }
+  // Each character is built as its card says it looks (`look`: the toy
+  // figure's build, hair, clothes...), linked by characterId or by its name
+  // in the story's cast.
+  const cast = Array.isArray(sb?.characters) ? sb.characters : [];
+  for (const c of Array.isArray(scene.characters) ? scene.characters : []) {
+    if (!c || typeof c !== 'object') continue;
+    let cardId = typeof c.characterId === 'string' && c.characterId.trim() ? c.characterId.trim() : null;
+    if (!cardId && typeof c.name === 'string') {
+      const r = cast.find((x) => typeof x?.name === 'string' && x.name.toLowerCase() === c.name.toLowerCase());
+      cardId = typeof r?.characterId === 'string' && r.characterId.trim() ? r.characterId.trim() : null;
+    }
+    const look = cardId ? readCharacter(cardId)?.look : null;
+    if (look && typeof look === 'object' && JSON.stringify(c.look ?? null) !== JSON.stringify(look)) {
+      c.look = look;
+      changed = true;
     }
   }
   const stamps = modelStamps(scene);

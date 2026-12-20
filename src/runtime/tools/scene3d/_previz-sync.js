@@ -18,7 +18,7 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { listScenes, readScene, storyboardPath, cleanId } from './_store.js';
-import { locationViews } from '../../state/location-registry.js';
+import { locationViews, readLocation } from '../../state/location-registry.js';
 import { readObject, objectImages } from '../../state/object-registry.js';
 
 import { docDir } from '../../state/doc-root.js';
@@ -144,8 +144,29 @@ export function stampSources(scene, onlyShotIds = null) {
 export function previzStatus(storyboardId) {
   const id = cleanId(storyboardId);
   const sb = _readStoryboard(id);
-  const status = { storyboardId: id, totalShots: 0, upToDate: 0, missing: [], stale: [], orphans: [], scenes: [], layout: [], objects: [] };
+  const status = { storyboardId: id, totalShots: 0, upToDate: 0, missing: [], stale: [], orphans: [], scenes: [], layout: [], objects: [], places: [] };
   if (!sb) return status;
+  // The places the scenes play in whose card is not ready for the previz
+  // yet: no views (nothing to model from) or no 3D set. They are built
+  // BEFORE any scene is blocked in them (user rule: places first).
+  // Each place also carries the story scenes that play in it: the set is
+  // modelled faithfully where they play (what their cameras will see).
+  const placeScenes = new Map();
+  for (const sc of sb.scenes || []) {
+    const ids = Array.isArray(sc?.locationIds) ? sc.locationIds : sc?.locationId ? [sc.locationId] : [];
+    for (const lid of ids) {
+      if (typeof lid !== 'string' || !lid) continue;
+      if (!placeScenes.has(lid)) placeScenes.set(lid, []);
+      placeScenes.get(lid).push(sc.id);
+    }
+  }
+  for (const [lid, scenes] of placeScenes) {
+    const loc = readLocation(lid);
+    if (!loc) continue;
+    const hasRefs = locationViews(loc).length > 0 || (Array.isArray(loc.photos) && loc.photos.length > 0);
+    if (!hasRefs) status.places.push({ locationId: lid, needs: 'views', scenes });
+    else if (!loc.model) status.places.push({ locationId: lid, needs: 'model', scenes });
+  }
   const idx = _sbShotIndex(sb);
   status.totalShots = idx.size;
   const linked = new Map(); // storyboard shot id → { scene3d, shot }
@@ -250,6 +271,27 @@ export function refreshPrevizFlags(storyboardId, { markPending = false } = {}) {
 }
 
 /** The `previz3d` block tool results carry when the previz is behind. */
+/** The strict build order: the places come before the scenes set in them. */
+function _placesFirst(places) {
+  if (!places?.length) return '';
+  const views = places.filter((p) => p.needs === 'views').map((p) => p.locationId);
+  const models = places.filter((p) => p.needs === 'model').map((p) => p.locationId);
+  const where = places.map((p) => `${p.locationId} (story scenes ${(p.scenes || []).join(', ')})`).join('; ');
+  return 'ORDER (strict): the PLACES come first, the scenes after. ' +
+    (views.length ? `First give these location cards their views (generate_location_plate): ${views.join(', ')}. ` : '') +
+    'PLAYING AREAS: read the story scenes set in each place and decide WHERE in the place each one plays. ' +
+    'A big place (a street, a square, a city block, a station, any place larger than what one view shows up close) needs ' +
+    'one view of EACH playing area the existing views do not show up close: generate_location_plate with the plate as ' +
+    'reference and a label naming that area, so the area has a real picture to be modelled from. ' +
+    `Then model the 3D set of every place without one (${where}): one model-builder per place, all in parallel, ` +
+    'with ALL its views / photos as references, its locationId, AND its playing areas (which scene plays where and what ' +
+    'their cameras will see): the set is faithful to the pictures above all in those areas, every facade, shop front, ' +
+    'doorway, tree, kerb and piece of street furniture at its place, so the video model has the real place to follow; ' +
+    'away from them it can stay simple. WAIT for all of them. ' +
+    'Only when every place has its set, block the scenes in them (previz-creators), each one told its playing area: the ' +
+    'action plays THERE, in the modelled area, never in a part of the set that no picture shows. ';
+}
+
 export function previzDirective(status) {
   if (!status || !status.totalShots) return null;
   const { missing, stale, orphans, layout = [], objects = [] } = status;
@@ -269,6 +311,7 @@ export function previzDirective(status) {
     ...status,
     instruction:
       'The 3D previz is PART of the storyboard and must match it. ' + parts.join('; ') + '. ' +
+      _placesFirst(status.places) +
       'Activate the scene-3d skill and, BEFORE telling the user the storyboard is done: ' +
       (status.scenes.length
         ? 'update the existing scene3d scene(s) (get_scene3d → update_scene3d: re-block only the listed shots, add missing ones, remove orphans), '

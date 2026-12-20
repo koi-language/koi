@@ -11,6 +11,7 @@ import crypto from 'crypto';
 import { readScene, renderDir, cleanId } from './_store.js';
 import { runBuilder } from './_blender.js';
 import { BUILD_SCENE_PY } from './_build-scene-py.js';
+import { withDialogueSpeech } from './_dialogue-speech.js';
 
 export default {
   type: 'export_scene3d_viewer',
@@ -37,7 +38,7 @@ export default {
     const glb = path.join(dir, `viewer-${hash}.glb`);
     if (!fs.existsSync(glb) || !fs.existsSync(`${glb}.json`)) {
       const snap = path.join(dir, `.snapshot-viewer-${process.pid}-${Date.now()}.json`);
-      fs.writeFileSync(snap, JSON.stringify(scene), 'utf8');
+      fs.writeFileSync(snap, JSON.stringify(withDialogueSpeech(scene)), 'utf8');
       try {
         await runBuilder(['--scene', snap, '--export-glb', `${glb}.part.glb`]);
         fs.renameSync(`${glb}.part.glb.json`, `${glb}.json`);

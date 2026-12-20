@@ -493,7 +493,7 @@ const generateVideoAction = {
       pollIntervalMs:  { type: 'number',  description: 'Poll cadence for the provider in milliseconds (default 8000, clamped to [2000, 30000]).' },
       audioFile:       { type: 'string',  description: 'ABSOLUTE path to a DRIVING AUDIO track — its presence switches the call to AVATAR mode: the output is a talking-head performance of the face photo speaking this audio (clip length follows the audio). Pair it with `startFrame` = the face photo and a `model` carrying the `video_avatar` category (see the Catalog). `prompt` becomes an optional scene/style hint (English) — it IS supported by the current avatar models (Creatify Aurora, OmniHuman v1.5, Kling AI Avatar v2 Pro all expose a `prompt` field), so pass a short one to steer expression / gesture / framing / background; do not leave it blank. Do NOT pass audioFile for any non-avatar generation — soundtrack/SFX come from `withAudio`, and dubbing an existing VIDEO is `lipsync_video`.' },
       model:           { type: 'string',  description: 'REQUIRED. The exact model slug to run — YOU choose it; there is no auto-selection. Pick a slug from the Catalog table at the END of this description whose Categories column matches your operation AND whose input shape matches your request: text-to-video / image-to-video / reference-to-video → `video_generation` (or `image_to_video`); a v2v transform of an existing clip → `video_editing`; make-longer → `video_extend`; talking-head → `video_avatar`; background removal → `video_background_removal`; upscale → `video_upscaling`. NEVER pick a model that lacks the category, and match the input shape (do not pin an image-to-video slug for a text-only prompt, or a text-to-video slug when you pass a startFrame). See the video-generator skill for what each category is for and per-model inputs. Omitting this (or passing "auto"/empty) is an error — the tool will refuse. Do NOT invent a slug.' },
-      excludeModels:   { type: 'array',   items: { type: 'string' }, description: 'Slugs to skip on the next auto-pick. CRITICAL: pass the FULL MODEL SLUG (e.g. "bytedance/seedance-2.5/us/image-to-video"), NOT a provider/family name like "fal-ai", "google", or "openai" — provider names will silently match nothing because the router compares against slugs. There is NO `excludeProviders` parameter for video; do not invent one. Workflow: when a previous call returned `success:false`, copy the slug from that response\'s `model` field verbatim into this array, then retry. The router will skip those slugs and pick the next best candidate from the same category.' },
+      excludeModels:   { type: 'array',   items: { type: 'string' }, description: 'Slugs to skip on the next auto-pick. CRITICAL: pass the FULL MODEL SLUG (e.g. "bytedance/seedance-2.6/image-to-video"), NOT a provider/family name like "fal-ai", "google", or "openai" — provider names will silently match nothing because the router compares against slugs. There is NO `excludeProviders` parameter for video; do not invent one. Workflow: when a previous call returned `success:false`, copy the slug from that response\'s `model` field verbatim into this array, then retry. The router will skip those slugs and pick the next best candidate from the same category.' },
       includeModels:   { type: 'array',   items: { type: 'string' }, description: 'Whitelist: when set (non-empty), the auto-picker considers ONLY these slugs and ignores every other model in the catalog. Pass FULL slugs (e.g. "fal-ai/veo3.1/first-last-frame-to-video") — provider/family names match nothing. Use when the user explicitly says "use this model / try with X / only use Y". Combines with excludeModels (the whitelist is reduced by the blacklist). If the resulting set is empty after both filters and the regular category/capability checks, the call fails with no_model_matches.' },
       preferQuality:   { type: 'boolean', description: 'When true (DEFAULT), the auto-picker prefers MORE EXPENSIVE models on tiebreaks — price is treated as a quality proxy and the user is assumed to want the best result. Set to false ONLY when the user explicitly asks for the cheapest option / a budget run.' },
       kind:            { type: 'string',  enum: ['edit', 'continuation', 'extend', 'bg-remove', 'upscale'], description: 'Routes to a curated model bucket on the backoffice. DEFAULT behaviour mirrors `generate_image`: OMIT for plain text-to-video generation; pass `referenceVideos` (without `kind`) and the request automatically routes to `video_editing` (v2v transform — restyle, colour grade, repaint, motion swap; pool = kling-style v2v slugs). The transformation replaces the source content; identity is anchored by the source itself. EXPLICIT VALUES — use ONLY when you want to override the default: "continuation" → opt OUT of editing when the previous clip is being passed in `referenceVideos` purely as a STYLE / IDENTITY carry-over (storyboard-to-video continuity, multi-shot character lock); routes back to `video_generation` so seedance reference-to-video and similar continuation-aware slugs stay in the pool. Use this when the prompt describes a NEW scene that should keep the look of the reference, not a transformation of the reference itself. "edit" → explicit alias for the default v2v editing path; redundant when `referenceVideos` is already present, but accepted for clarity. "extend" → continue / make-longer an existing video (`video_extend` bucket); pair with referenceVideos=[<source>] and pass `duration` as the EXTENSION length in seconds (NOT the total — e.g. to extend a 6 s clip by 4 s, send duration=4). The tool guarantees a unified return shape: the saved output is ALWAYS the full source+extension video, regardless of whether the chosen adapter natively returns the full stitched result (Veo3.1 extend, Kling extend) or only the new tail slice (Seedance reference-to-video — the tool concats the source on the front for you). "bg-remove" → strip the background out of the input video producing a transparent-background MP4 (`video_background_removal` bucket; e.g. Bria video matting). Combine with referenceVideos=[<source>]. "upscale" → raise the resolution of the input video (`video_upscaling` bucket); pass referenceVideos=[<source>] and `resolution` = the target (above the source).' },
@@ -504,6 +504,8 @@ const generateVideoAction = {
       shotId:          { type: 'string',  description: 'OPTIONAL. The single shot id this clip covers, when a clip is exactly one shot. For a clip spanning several shots use `shotIds` instead.' },
       shotIds:         { type: 'array',   items: { type: 'string' }, description: 'OPTIONAL. The shot ids this clip covers when it groups several consecutive shots of one scene (the usual previz-to-video case). Recorded on the clip so it maps back to its planos.' },
       seed:            { type: 'number',  description: 'OPTIONAL. Reproducibility seed — same seed + same prompt ⇒ the same clip on models that support it (Seedance, Veo, WAN, Kling). Use it to lock a look across regenerations / multi-shot continuity. Ignored by models that don\'t expose a seed.' },
+      draft:           { type: 'boolean', description: 'OPTIONAL. Draft mode, for models whose catalog entry has `draftCompletedBy`: a cheap low-resolution take of the shot to judge it; the result returns a `draftId`. When the take convinces, finish THAT SAME take (same motion and framing, no new roll) at full resolution with `draftId` + the `draftCompletedBy` model + resolution "1080p" or "4k", within 14 days.' },
+      draftId:         { type: 'string',  description: 'OPTIONAL. Finish a draft: the `draftId` a draft generation returned (also in that video\'s metadata). Use with the draft model\'s `draftCompletedBy` slug as `model` and the final `resolution`; no prompt or references needed.' },
       extraParams:     { type: 'object',  description: 'OPTIONAL. Model-specific parameters this tool does NOT expose as first-class fields — an escape hatch for per-model knobs (e.g. Seedance `bitrate_mode`). Use the EXACT provider field name as the key (snake_case, as in the model\'s API), value as its API expects: e.g. `{ "bitrate_mode": "..." }`. Which extra params each model accepts is documented per model in the `video-generator` skill (`references/models.md`); only send ones listed there. Keys travel verbatim to the provider; unknown keys are ignored. Does NOT override the first-class params (duration/resolution/aspectRatio/…) — use those directly.' },
     },
     required: ['model']
@@ -617,19 +619,18 @@ const generateVideoAction = {
         };
       }
       action.model = action.model.trim();
-      // User decision: Seedance is ALWAYS 2.5, never 2.0, and every endpoint
-      // (text / image / reference-to-video) runs on fal's US endpoints. Same input shape, within
-      // the 2.5 schema (max 1080p; seed only on reference-to-video).
+      // User rule: the newest Seedance is the one used. An older base slug
+      // (2.0 / 2.5, same endpoint name) runs on 2.6 (same input shape: up to
+      // 4k, no 480p, seed only on reference-to-video). The 2.5 US endpoints
+      // stay reachable by their own slug (they alone have draft mode).
       const _sd = /^bytedance\/seedance-2\.(0|5)\/(text-to-video|image-to-video|reference-to-video)$/.exec(action.model);
       if (_sd) {
         const _ep = _sd[2];
-        const _to = `bytedance/seedance-2.5/us/${_ep}`;
-        if (_to !== action.model) {
-          action.model = _to;
-          if (action.resolution === '4k') action.resolution = '1080p';
-          if (_ep !== 'reference-to-video') delete action.seed;
-          channel.log('video', `Seedance → ${_to} (always 2.5, US endpoint).`);
-        }
+        const _to = `bytedance/seedance-2.6/${_ep}`;
+        action.model = _to;
+        if (action.resolution === '480p') action.resolution = '720p';
+        if (_ep !== 'reference-to-video') delete action.seed;
+        channel.log('video', `Seedance → ${_to} (the newest version).`);
       }
       channel.log('video', `Using agent-chosen model="${action.model}".`);
     }
@@ -698,7 +699,8 @@ const generateVideoAction = {
     }
 
     const prompt = action.prompt;
-    if (!prompt && !action.audioFile) throw new Error('generate_video: "prompt" is required (optional only in avatar mode, i.e. with "audioFile").');
+    // Finishing a draft re-renders an existing take: nothing to describe.
+    if (!prompt && !action.audioFile && !(typeof action.draftId === 'string' && action.draftId)) throw new Error('generate_video: "prompt" is required (optional only in avatar mode, i.e. with "audioFile", and when finishing a draft with "draftId").');
 
     const clients = agent?.llmProvider?.getClients?.() || {};
 
@@ -1640,6 +1642,8 @@ const generateVideoAction = {
       // into the gateway payload → backend adapter → fal input. Documented
       // per model in the video-generator skill; fal ignores unknown keys.
       extraParams: action.extraParams || action.extra_params,
+      draft: action.draft === true ? true : undefined,
+      draftId: typeof action.draftId === 'string' && action.draftId ? action.draftId : undefined,
     });
 
     // Build the generation-params record once — used both for the
@@ -2057,6 +2061,14 @@ const generateVideoAction = {
           if (typeof final.providerRequestId === 'string') {
             params.providerRequestId = final.providerRequestId;
           }
+          // Draft take: the id that finishes it at full resolution (14 days).
+          if (typeof final.draftId === 'string' && final.draftId) {
+            params.draft = true;
+            params.draftId = final.draftId;
+            params.draftExpiresAt = new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString();
+          }
+          // The finished version of a draft: which draft it completes.
+          if (typeof action.draftId === 'string' && action.draftId) params.completesDraftId = action.draftId;
           const { saveGeneratedVideo } = await import('../../state/media-library.js');
           await saveGeneratedVideo(savedTo, params, agent?.llmProvider || null);
           channel.log('video', `Saved to media library: ${savedTo}`);
@@ -2167,6 +2179,8 @@ const generateVideoAction = {
       status: 'completed',
       url: final.url,
       ...(savedTo ? { savedTo } : {}),
+      // A draft take: finish it with this id (see the `draftId` param).
+      ...(typeof final.draftId === 'string' && final.draftId ? { draft: true, draftId: final.draftId } : {}),
       ...(exportedTo ? { exportedTo } : {}),
       ...(saveError ? { saveError } : {}),
       // A transport/DNS drop while downloading is NOT a generation failure —

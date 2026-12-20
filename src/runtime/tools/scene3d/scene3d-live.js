@@ -10,6 +10,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import net from 'net';
 import path from 'path';
 import { spawn } from 'child_process';
@@ -18,7 +19,9 @@ import { stampSources, refreshPrevizFlags } from './_previz-sync.js';
 import { channel } from '../../io/channel.js';
 import { ensureBlender, builderScriptPath, liveSurfaceLib } from './_blender.js';
 import { takeSlot, LIVE_SLOTS } from './_blender-pool.js';
+import { addonsEnv, addonsSignature } from './_blender-addons.js';
 import { readDocJson, stringifyDocJson } from '../../state/project-paths.js';
+import { withDialogueSpeech } from './_dialogue-speech.js';
 
 const _sessions = new Map(); // "<sceneId>#<slot>" → { proc, port, ctl }
 
@@ -182,7 +185,7 @@ function _stop(sceneId, { park = true } = {}) {
   _sessions.delete(sceneId);
   try { s.ctl?.sock.destroy(); } catch { /* closed */ }
   if (park && s.proc.exitCode == null && !s.proc.killed) {
-    _parked.push({ proc: s.proc, port: s.port, log: s.log });
+    _parked.push({ proc: s.proc, port: s.port, log: s.log, addons: s.addons });
     while (_parked.length && _sessions.size + _parked.length > MAX_BLENDERS) _kill(_parked.shift().proc);
   } else {
     _kill(s.proc);
@@ -259,6 +262,12 @@ async function _fromPool(snap) {
   while (_parked.length) {
     const p = _parked.pop(); // the most recent: its shaders are the freshest
     if (_gone(p.proc)) continue;
+    // Started with another set of the user's Blender add-ons (Settings > 3D):
+    // they load only at start, so it cannot take this scene.
+    if ((p.addons || '') !== addonsSignature()) {
+      _kill(p.proc);
+      continue;
+    }
     if (!await _ping(p.port)) {
       channel.log('scene3d', `pooled Blender ${p.proc.pid} on :${p.port} does not answer: replaced`);
       _kill(p.proc);
@@ -416,11 +425,11 @@ export default {
     const dir = renderDir(id);
     fs.mkdirSync(dir, { recursive: true });
     const snap = path.join(dir, `.snapshot-live-${process.pid}-${key.split("#")[1]}.json`);
-    fs.writeFileSync(snap, JSON.stringify(scene), 'utf8');
+    fs.writeFileSync(snap, JSON.stringify(withDialogueSpeech(scene)), 'utf8');
     const reused = await _fromPool(snap);
     if (reused) {
       channel.log('scene3d', `live ${key}: reused a pooled Blender`);
-      _sessions.set(key, { proc: reused.proc, port: reused.port, log: reused.log });
+      _sessions.set(key, { proc: reused.proc, port: reused.port, log: reused.log, addons: reused.addons });
       return _started(key, id, scene, reused.port, surfaceLib);
     }
     // A slot of the Blender pool, held until this process exits.
@@ -437,9 +446,9 @@ export default {
       '-P', builderScriptPath(), '--', '--scene', snap, '--live', String(port),
       // Frames through shared memory (IOSurface) when the native lib exists.
       ...(surfaceLib ? ['--surface-lib', surfaceLib] : []),
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...addonsEnv() } });
     const log = { tail: '' };
-    _sessions.set(key, { proc, port, log });
+    _sessions.set(key, { proc, port, log, addons: addonsSignature() });
     release.launched();
     proc.once('error', release);
     proc.on('exit', (code, signal) => {
@@ -455,6 +464,7 @@ export default {
     // and an error inside the live loop goes to the log as it happens.
     const keep = (d) => {
       log.tail = (log.tail + d).slice(-4000);
+      _liveLog(port, d);
       if (String(d).includes('[scene3d] tick error')) channel.log('scene3d', `live ${port}: ${String(d).slice(-1500)}`);
     };
     proc.stdout.on('data', keep);
@@ -486,4 +496,17 @@ function _started(key, id, scene, port, surfaceLib) {
     // evicts a scene some view still shows.
     liveSlots: MAX_BLENDERS,
   };
+}
+
+
+// Everything the stage's Blenders print (add-ons included: a phone camera
+// add-on's errors only show here), in one file in the system temp folder,
+// kept under ~4 MB.
+const _LIVE_LOG = path.join(os.tmpdir(), 'braxil-scene3d-live.log');
+function _liveLog(port, d) {
+  try {
+    try { if (fs.statSync(_LIVE_LOG).size > 4e6) fs.truncateSync(_LIVE_LOG, 0); } catch { /* none yet */ }
+    const text = String(d).split('\n').filter((l) => l && !l.startsWith('[live-perf]')).map((l) => `${port} ${l}`).join('\n');
+    if (text) fs.appendFileSync(_LIVE_LOG, text + '\n');
+  } catch { /* best-effort */ }
 }

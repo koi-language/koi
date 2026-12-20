@@ -40,6 +40,7 @@ const PRESETS = {
     { id: 'Brian', label: 'Brian', gender: 'male' },
     { id: 'Daniel', label: 'Daniel', gender: 'male' },
     { id: 'Bill', label: 'Bill', gender: 'male' },
+    { id: 'Adam', label: 'Adam', gender: 'male' },
   ],
   minimax: [
     { id: 'Wise_Woman', label: 'Wise Woman', gender: 'female' },

@@ -30,38 +30,44 @@ import { BUILD_MODEL_PY } from './_build-model-py.js';
 import { RAGDOLL_PY } from './_ragdoll-py.js';
 import { LIVE_SURFACE_C } from './_live-surface-c.js';
 
-export const BLENDER_VERSION = '4.5.15';
-const _SERIES = 'Blender4.5';
-const _BASE = `https://download.blender.org/release/${_SERIES}`;
+// Blender 5.2 LTS (Python 3.13): the add-ons users install (VirtuCamera...)
+// ship compiled parts for it. Blender 5 has no Intel Mac build: those stay
+// on 4.5 LTS (the scripts run on both).
+export const BLENDER_VERSION = '5.2.6';
+const _LEGACY = '4.5.15';
+const _base = (v) => `https://download.blender.org/release/Blender${v.split('.').slice(0, 2).join('.')}`;
 
-// sha256 from https://download.blender.org/release/Blender4.5/blender-4.5.15.sha256
+// sha256 from https://download.blender.org/release/Blender5.2/blender-5.2.6.sha256
+// (and Blender4.5/blender-4.5.15.sha256 for the Intel Mac).
 const _RECIPES = {
   'darwin-arm64': {
     file: `blender-${BLENDER_VERSION}-macos-arm64.dmg`,
-    sha256: 'bfbc0bda099d1ab7aef0992a584f872f58bed9bb491210ad45f9ca071aa2e688',
+    sha256: '443a85db32d012141f7420a656f6eea6199a93e29fa32d306de087bb4b48abde',
     bin: 'Blender.app/Contents/MacOS/Blender',
   },
   'darwin-x64': {
-    file: `blender-${BLENDER_VERSION}-macos-x64.dmg`,
+    version: _LEGACY,
+    file: `blender-${_LEGACY}-macos-x64.dmg`,
     sha256: '3801a97619292a012ede0e855ee705ae872a680474845297b777254f7f21ed78',
     bin: 'Blender.app/Contents/MacOS/Blender',
   },
   'linux-x64': {
     file: `blender-${BLENDER_VERSION}-linux-x64.tar.xz`,
-    sha256: '0d2b8bb2efe97e6c8eb57de6b7322f8800e1984e3125b60decca5f6771e4773e',
+    sha256: 'cb46b4a3f2cb033e4a1813d024ca5b184bd8738194e5aca8e6d313cd8a4cde4e',
     bin: `blender-${BLENDER_VERSION}-linux-x64/blender`,
   },
   'win32-x64': {
     file: `blender-${BLENDER_VERSION}-windows-x64.zip`,
-    sha256: '52dd02fd74877fa08e74b67d7854cf32468a232c02aaa19b6844c91285574f8d',
+    sha256: '005457c5228eb777adadc3587a8d8eef864cac730b92001f6cffd1918c1f033e',
     bin: `blender-${BLENDER_VERSION}-windows-x64/blender.exe`,
   },
   'win32-arm64': {
     file: `blender-${BLENDER_VERSION}-windows-arm64.zip`,
-    sha256: 'a095662a0c0063ccfb3d50760462d4a3cc74e6ee20880e85f639c28bc323db93',
+    sha256: '8f53dbbbbae93344e283a7e8e083cdcb25f17fead12dd4517810db0ea6de4c11',
     bin: `blender-${BLENDER_VERSION}-windows-arm64/blender.exe`,
   },
 };
+const _versionFor = (recipe) => recipe?.version || BLENDER_VERSION;
 
 function _home() {
   return process.env.HOME || os.homedir();
@@ -142,7 +148,11 @@ export function findBlender() {
     const pinned = path.join(blenderDir(), recipe.bin);
     if (fs.existsSync(pinned)) {
       const v = _versionOf(pinned);
-      if (v) return (_cached = { bin: pinned, version: v, source: 'pinned' });
+      // Another version left by an older Braxil is not ours: ensureBlender
+      // installs the pinned one over it.
+      if (v && v.split('.').slice(0, 2).join('.') === _versionFor(recipe).split('.').slice(0, 2).join('.')) {
+        return (_cached = { bin: pinned, version: v, source: 'pinned' });
+      }
     }
   }
   for (const c of _systemCandidates()) {
@@ -175,7 +185,7 @@ async function _download(url, dest, onProgress) {
     const now = Date.now();
     if (onProgress && total && now - lastTick > 400) {
       lastTick = now;
-      onProgress(0.9 * (got / total), `Downloading Blender ${BLENDER_VERSION}… ${Math.round(got / 1e6)}/${Math.round(total / 1e6)} MB`);
+      onProgress(0.9 * (got / total), `Downloading Blender… ${Math.round(got / 1e6)}/${Math.round(total / 1e6)} MB`);
     }
   });
   await pipeline(rd, fs.createWriteStream(dest));
@@ -199,7 +209,7 @@ function _trim(dir, recipe) {
   const root = path.join(dir, recipe.bin.startsWith('Blender.app')
     ? path.join('Blender.app', 'Contents', 'Resources')
     : path.dirname(recipe.bin));
-  const series = BLENDER_VERSION.split('.').slice(0, 2).join('.');
+  const series = _versionFor(recipe).split('.').slice(0, 2).join('.');
   for (const rel of _TRIM) fs.rmSync(path.join(root, series, rel), { recursive: true, force: true });
 }
 
@@ -219,8 +229,9 @@ async function _install(onProgress, { dir: outDir, key: platformKey, trim = fals
   const dir = outDir || blenderDir();
   fs.mkdirSync(dir, { recursive: true });
   const archive = path.join(dir, `${recipe.file}.part`);
-  onProgress?.(0, `Downloading Blender ${BLENDER_VERSION}…`);
-  await _download(`${_BASE}/${recipe.file}`, archive, onProgress);
+  const version = _versionFor(recipe);
+  onProgress?.(0, `Downloading Blender ${version}…`);
+  await _download(`${_base(version)}/${recipe.file}`, archive, onProgress);
   const sum = await _sha256(archive);
   if (sum !== recipe.sha256) {
     fs.rmSync(archive, { force: true });
@@ -249,8 +260,8 @@ async function _install(onProgress, { dir: outDir, key: platformKey, trim = fals
   }
   if (trim) _trim(dir, recipe);
   if (outDir) {
-    onProgress?.(1, `Blender ${BLENDER_VERSION} unpacked`);
-    return { bin: path.join(dir, recipe.bin), version: BLENDER_VERSION, source: 'bundle' };
+    onProgress?.(1, `Blender ${version} unpacked`);
+    return { bin: path.join(dir, recipe.bin), version, source: 'bundle' };
   }
   _cached = null;
   const found = findBlender();

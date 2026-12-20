@@ -394,6 +394,9 @@ export async function fetchMediaModelRows(kind) {
         // accepts (aspect ratios / resolutions / durations): the GUI prompt
         // bar offers only these for the chosen model.
         requires: Array.isArray(m.requires) ? m.requires : [],
+        // Draft mode: the slug that finishes this model's drafts at full
+        // resolution (absent: no draft mode).
+        ...(typeof m.draftCompletedBy === 'string' && m.draftCompletedBy ? { draftCompletedBy: m.draftCompletedBy } : {}),
         params: m.params && typeof m.params === 'object' ? m.params : {},
         // When the provider published the endpoint (ISO), or null: the GUI
         // lists the newest models first.
@@ -1698,6 +1701,66 @@ export class GatewayAudioGen extends BaseAudioGen {
    *
    *  Returns: { voiceId, model, name?, sampleUrl?, provider }.
    */
+  /** Speech-to-speech: [audioBuffer] re-spoken by `opts.voice`, same timing
+   *  and acting. Uploads the source to fal storage, then runs the model.
+   *  Returns { audio: Buffer, format, model, creditsCost? }. */
+  async changeVoice(audioBuffer, opts = {}) {
+    if (!Buffer.isBuffer(audioBuffer)) {
+      throw new Error('changeVoice: audioBuffer must be a Buffer');
+    }
+    const resolvedModel = await _resolveMediaModel('audio', this.model, opts, (models, req) =>
+      import('./media-model-router.js').then(({ pickAudioModel, MediaModelRoutingError }) => {
+        try {
+          return pickAudioModel(models, req);
+        } catch (e) {
+          if (e instanceof MediaModelRoutingError) throw _toNoMatchError(e);
+          throw e;
+        }
+      }),
+      { kind: 'voice-change', label: opts.label },
+    );
+    const filename = opts.sourceFilename || 'source.mp3';
+    const uploadHeaders = { ...getAuthHeaders() };
+    delete uploadHeaders['content-type'];
+    uploadHeaders['Content-Type'] = opts.sourceMimeType || _audioMimeFromFilename(filename);
+    const uploadRes = await fetch(
+      `${getGatewayBase()}/uploads/audio?filename=${encodeURIComponent(filename)}`,
+      { method: 'POST', headers: uploadHeaders, body: audioBuffer, signal: _stallSignal(opts.abortSignal, _MEDIA_SUBMIT_TIMEOUT_MS) },
+    );
+    await throwIfQuotaExceeded(uploadRes);
+    if (!uploadRes.ok) {
+      const body = await uploadRes.text().catch(() => '');
+      throw new Error(`Gateway audio upload error (${uploadRes.status}): ${body}`);
+    }
+    const { url: audioUrl } = await uploadRes.json();
+    const res = await fetch(`${getGatewayBase()}/media/audio/voice-change`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        model: resolvedModel,
+        audio_url: audioUrl,
+        ...(opts.voice ? { voice: opts.voice } : {}),
+        ...(typeof opts.seed === 'number' ? { seed: opts.seed } : {}),
+        ...(opts.extraParams ? { extraParams: opts.extraParams } : {}),
+      }),
+      signal: _stallSignal(opts.abortSignal, _MEDIA_SUBMIT_TIMEOUT_MS),
+    });
+    await throwIfQuotaExceeded(res);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Gateway voice-change error (${res.status}): ${body}`);
+    }
+    const audio = Buffer.from(await res.arrayBuffer());
+    const ct = res.headers.get('content-type') || 'audio/mpeg';
+    const cost = Number(res.headers.get('x-koi-credits-cost'));
+    return {
+      audio,
+      format: ct.includes('wav') ? 'wav' : ct.includes('ogg') || ct.includes('opus') ? 'opus' : 'mp3',
+      model: res.headers.get('x-koi-model') || resolvedModel,
+      ...(Number.isFinite(cost) ? { creditsCost: cost } : {}),
+    };
+  }
+
   async cloneVoice(audioBuffer, opts = {}) {
     if (!Buffer.isBuffer(audioBuffer)) {
       throw new Error('cloneVoice: audioBuffer must be a Buffer');
@@ -2059,6 +2122,10 @@ export class GatewayVideoGen extends BaseVideoGen {
     if (typeof opts.keepOriginalSound === 'boolean') {
       payload.keep_original_sound = opts.keepOriginalSound;
     }
+    // Draft mode: a cheap low-resolution take that returns a draft_id; the
+    // model's draft-complete slug finishes THAT take at full resolution.
+    if (opts.draft === true) payload.draft = true;
+    if (typeof opts.draftId === 'string' && opts.draftId) payload.draft_id = opts.draftId;
     // numShots: legacy scalar path, only honoured when no explicit
     // shots[] array is present.
     if (!shots && typeof opts.numShots === 'number' && opts.numShots > 1) {
@@ -2282,6 +2349,7 @@ export class GatewayVideoGen extends BaseVideoGen {
     // the image queue path above.
     if (typeof data.creditsCost === 'number') out.creditsCost = data.creditsCost;
     if (typeof data.providerRequestId === 'string') out.providerRequestId = data.providerRequestId;
+    if (typeof data.draftId === 'string' && data.draftId) out.draftId = data.draftId;
     // Multishot: surface each shot's status so the tool can save every
     // URL as it completes. Each entry follows the same shape as the
     // top-level (id/status/url) but with an `index` so callers keep

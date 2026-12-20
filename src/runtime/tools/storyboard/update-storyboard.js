@@ -36,7 +36,7 @@ function _err(error) { return { success: false, error }; }
 // instead of silently losing the edit.
 const ROOT_FIELDS = new Set([
   'name', 'aspect', 'synopsis', 'characters', 'locations', 'objects', 'lighting', 'stylePrompt',
-  'continuity', 'references', 'seed',
+  'continuity', 'references', 'seed', 'sequences',
 ]);
 const SCENE_FIELDS = new Set([
   'title', 'location', 'locationIds', 'locationId', 'notes', 'synopsis', 'references',

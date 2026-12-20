@@ -394,6 +394,7 @@ function _validateClip(c, settings) {
   // sneak through and pollute the canonical schema.
   const _passthrough = [
     'locked',
+    'voiceSwap', // a voice change on an audio clip: {original, changed, voice, voiceLabel}
     'aiState',
     'aiStartFrameClipId',
     'aiEndFrameClipId',

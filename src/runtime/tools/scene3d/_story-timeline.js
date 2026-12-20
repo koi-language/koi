@@ -23,6 +23,7 @@ import path from 'path';
 import { listScenes, readScene, writeScene, storyboardPath, renderDir, renderScene, livePath, isLivePath, sceneDurationMs, relayShots } from './_store.js';
 import { createTimeline, getTimeline, lastCanvas, lockedClips, updateTimeline } from '../../state/timelines.js';
 import { stampSources } from './_previz-sync.js';
+import { persistDialogueSpeech } from './_dialogue-speech.js';
 import { channel } from '../../io/channel.js';
 
 import { docDir } from '../../state/doc-root.js';
@@ -491,6 +492,8 @@ export function applyStoryTimelineEdits(tl) {
   const sceneOf = (sid) => {
     if (!scenes.has(sid)) {
       const s = readScene(sid);
+      // The lines are action: fixed where they are said before the cameras move.
+      if (s) persistDialogueSpeech(s);
       scenes.set(sid, { s, touched: new Set() });
     }
     return scenes.get(sid);
@@ -577,7 +580,7 @@ export function applyStoryTimelineEdits(tl) {
   for (const [sid, e] of scenes) {
     if (!e.s) continue;
     // The clips decide which stretch of the action each camera watches; the
-    // action itself is not touched. The saved clips follow.
+    // action itself is continuous and never touched. The saved clips follow.
     for (const id of relayShots(e.s)) e.touched.add(id);
     for (const c of clips) {
       if (c.scene3d.sceneId !== sid) continue;

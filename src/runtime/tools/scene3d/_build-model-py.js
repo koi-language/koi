@@ -2156,6 +2156,8 @@ def _light_exposure(ri=0):
     k = 320.0 / max(rc["w"], rc["h"])
     r_.resolution_x, r_.resolution_y = max(2, int(rc["w"] * k)), max(2, int(rc["h"] * k))
     r_.resolution_percentage = 100
+    if hasattr(r_.image_settings, "media_type"):  # Blender 5.x
+        r_.image_settings.media_type = "IMAGE"
     r_.image_settings.file_format = "PNG"
     total = 1.0
     for _k in range(3 if bpy.data.objects.get("set_fill") else 2):
@@ -3649,6 +3651,8 @@ def _focus_render(ri, bx, path, long_side=1400):
     r.use_border, r.use_crop_to_border = True, True
     r.border_min_x, r.border_max_x = x0, x1
     r.border_min_y, r.border_max_y = 1.0 - y1, 1.0 - y0
+    if hasattr(r.image_settings, "media_type"):  # Blender 5.x
+        r.image_settings.media_type = "IMAGE"
     r.image_settings.file_format = "PNG"
     r.filepath = path
     scn.camera = rc["obj"]
@@ -4110,6 +4114,11 @@ for m in list(bpy.data.materials):
 _mark("export")
 bpy.ops.import_scene.gltf(filepath=glb)
 _mark("reimport")
+# The glTF round trip drops custom properties: tag the photo sky again by its
+# name, or the overview cameras (outside the dome) see only the dome.
+for o in bpy.data.objects:
+    if o.name.startswith("sky_dome"):
+        o["sky"] = True
 bpy.context.view_layer.update()
 if args.clay:
     try:
@@ -4132,6 +4141,8 @@ try:
     scn.view_settings.view_transform = "AgX"
 except Exception:
     pass
+if hasattr(r.image_settings, "media_type"):  # Blender 5.x
+    r.image_settings.media_type = "IMAGE"
 r.image_settings.file_format = "PNG"
 r.film_transparent = False
 

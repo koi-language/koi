@@ -107,10 +107,11 @@ for name, (_, _, _, size, pct) in PARTS.items():
 
 def limits(name):
     left = name.endswith("L")
-    if name.startswith("shin"):
-        return ((-140, 0), (0, 0), (0, 0))
-    if name.startswith("forearm"):
-        return ((0, 145), (0, 0), (0, 0))
+    # A toy figure's arms and legs are rigid (user rule): no elbow, no knee.
+    if name.startswith("shin") or name.startswith("forearm"):
+        return ((0, 0), (0, 0), (0, 0))
+    if name.startswith("upperarm"):  # a toy arm swings only forwards / backwards
+        return ((-60, 170), (0, 0), (0, 0))
     if name.startswith("thigh"):
         return ((-25, 120), (-40, 15) if left else (-15, 40), (-30, 30))
     # The middle axis of a generic joint is only valid within +-90 degrees.
@@ -214,7 +215,17 @@ def prepare(q0, vel, spin, friction):
             ob.keyframe_insert("rigid_body.kinematic", frame=fr)
         ob.rigid_body.kinematic = False
         ob.keyframe_insert("rigid_body.kinematic", frame=RELEASE + 1)
-        for fc in ob.animation_data.action.fcurves:
+        ad_ = ob.animation_data
+        act_ = ad_.action
+        if getattr(act_, "layers", None):  # Blender 5 layered actions
+            fcs_ = []
+            for layer_ in act_.layers:
+                for strip_ in layer_.strips:
+                    bag_ = strip_.channelbag(ad_.action_slot) if ad_.action_slot is not None else None
+                    fcs_.extend(bag_.fcurves if bag_ is not None else [])
+        else:
+            fcs_ = list(act_.fcurves)
+        for fc in fcs_:
             for kp in fc.keyframe_points:
                 kp.interpolation = "CONSTANT" if fc.data_path == "rigid_body.kinematic" else "LINEAR"
     # A joint's frame is read when the world is rebuilt, at the first frame.

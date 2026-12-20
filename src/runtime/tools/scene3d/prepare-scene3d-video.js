@@ -37,10 +37,11 @@ import { clipShotIds } from './_story-timeline.js';
 import { physicsReport } from './_physics.js';
 import { readDocJson } from '../../state/project-paths.js';
 
-/** The model 3D clips are generated with (user decision: Seedance 2.5). */
-export const SCENE3D_VIDEO_MODEL = 'bytedance/seedance-2.5/us/reference-to-video';
-// A take's reference is always baked at the model's top resolution (short side,
-// Seedance 2.5: 1080p) and top quality, whatever the take's output: a soft
+/** The model 3D clips are generated with (user decision: the newest Seedance,
+ *  2.6 since 20/12/2026). */
+export const SCENE3D_VIDEO_MODEL = 'bytedance/seedance-2.6/reference-to-video';
+// A take's reference is always baked at 1080p (short side) and top quality,
+// whatever the take's output: a soft
 // reference makes a soft take. generate_video scales it down to the output.
 const REFERENCE_SHORT_SIDE = 1080;
 // Seedance 2.5 reference-to-video: 4–30 s per generation.
@@ -162,7 +163,7 @@ function _objectRefs(scene, bakes, sb) {
       id,
       name: entry?.name || model?.name || p.object || id,
       ...(description ? { description } : {}),
-      previz: `grey ${p.shape || 'shape'}`,
+      previz: `${_colourWord(p.color)} ${p.shape || 'shape'}`,
       images,
       ...(details.length ? { details } : {}),
     });
@@ -334,10 +335,15 @@ function _run(bin, args) {
 
 /** Join baked windows end to end into one reference (cached by content). */
 export async function _join(sceneId, parts) {
-  if (parts.length === 1) return parts[0];
   const key = crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex').slice(0, 10);
   const out = path.join(renderDir(sceneId), `take-${key}.mp4`);
   if (fs.existsSync(out)) return out;
+  if (parts.length === 1) {
+    // Still a take file of its own: a bake is cleaned up as its shot changes,
+    // the reference a generated video was made from must stay.
+    try { fs.linkSync(parts[0], out); } catch { fs.copyFileSync(parts[0], out); }
+    return out;
+  }
   const list = `${out}.txt`;
   fs.writeFileSync(list, parts.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'), 'utf8');
   try {
@@ -466,7 +472,7 @@ export default {
           const len = i === g.length - 1
             ? Math.max(x.clip.durationMs, Math.min(x.clip.durationMs + takeMs - total, scene.durationMs - x.from))
             : x.clip.durationMs;
-          return bakeWindow(scene.id, x.shot.id, x.from, x.from + len, { ...referenceSize(scene), maxQuality: true, flatSurfaces: true });
+          return bakeWindow(scene.id, x.shot.id, x.from, x.from + len, { ...referenceSize(scene), maxQuality: true });
         }));
       } catch (e) {
         for (const x of g) failed.push({ clipId: x.clip.id, error: `3D bake failed: ${e.message}` });
@@ -554,7 +560,7 @@ export default {
       ...(failed.length ? { failed } : {}),
       next:
         'For EACH take (several → start them all with wait:false, then await): generate_video with `model` (always Seedance ' +
-        '2.5 reference-to-video), `referenceVideos: [referenceVideo]` (a grey 3D previz: keep its camera moves, composition, ' +
+        '2.5 reference-to-video), `referenceVideos: [referenceVideo]` (a 3D previz in the set\'s own colours: keep its camera moves, composition, ' +
         'where every character stands, travels and faces, the timing, and its CUTS exactly, re-render it photographically; ' +
         'its figures\' BODY MOTION is a crude placeholder, never copied), ALL its ' +
         '`referenceImages` (who and where — never drop them), `duration: durationSec`, `aspectRatio`, and ONE prompt ' +
@@ -568,21 +574,21 @@ export default {
         'sound continuous across the cuts. SOUND: no music in the take, even in the background or from a source in the ' +
         'scene (no score, song, humming or instrument sound); a band, radio or TV shown makes NO sound of its own; only ' +
         'sound effects, ambience and voices. Say so explicitly at the end of the prompt, unless the user asked for music ' +
-        'in the clip. PICTURE QUALITY: the grey reference only carries motion and framing, never its ' +
+        'in the clip. PICTURE QUALITY: the 3D reference only carries motion and framing, never its ' +
         'look. Ask for the sharpest image the model can give: crisp focus on the subject, fine detail in skin, hair and ' +
         'fabric, clean high-resolution picture. Never ask for softness or degradation (no soft focus, soft contrast, haze, ' +
         'heavy film grain, low-res, VHS) unless the user asked for that look. Same framing as the reference: nothing tighter, ' +
         'nothing wider, the headroom it has. THE REFERENCE IS THE MASTER FOR CAMERA AND PLACEMENT ONLY: open the prompt ' +
         'by saying the attached video\'s camera, framing, what is in and out of frame, positions, paths, sides and timing override ' +
-        'anything in the text, and right after that the grey figures are crude placeholders: take only where each one ' +
+        'anything in the text, and right after that the figures are crude placeholders: take only where each one ' +
         'is, moves to and faces, and their body pose (standing, seated, riding, lying, kneeling...). Say that each figure\'s two dark eyes, ' +
         'pale chest panel, dark back panel and dark toes only mark which way the body faces (front or back, face up or face down), must be obeyed for that, and are NOT rendered. Do NOT copy their ' +
         'stiff block shapes, limb movement or gestures; every person moves and acts ' +
         'naturally, like a real actor, as the text says. The figures are abstract on purpose; a take that mimics the ' +
-        'mannequin\'s pose or movement is a failed take. Say also that the reference\'s SURFACES carry no information: its flat grey ' +
-        'materials and any shape or pattern on the ground, walls or objects are NOT rendered; the look of every surface ' +
-        'comes ONLY from the reference images and the text (the 3D is for focus, framing and placement, never for what ' +
-        'things look like). Describe each moment with what `inFrameTimeline` says: `inFrame` is what the shot SHOWS, ' +
+        'mannequin\'s pose or movement is a failed take. Say also that the reference\'s colours and shapes are a rough 3D mock-up kept only so the model can read the ' +
+        'space (where the ground, walls, objects and depth are) for focus, framing and placement: its colours, textures, ' +
+        'sky, backgrounds and the blocky shapes of its models are NOT rendered and are NOT a guide to what anything looks ' +
+        'like; the look of every place, surface and object comes ONLY from the reference images and the text. Describe each moment with what `inFrameTimeline` says: `inFrame` is what the shot SHOWS, ' +
         '`offFrame` is what is near but OUT of shot (side, distance). Something that happens off frame IS said — and said ' +
         'as off frame: "A\'s car overtakes on his right, entirely out of frame: we never see it, only its roar, the wash of ' +
         'its passing and B\'s eyes following it". Never write it as seen while the reference does not show it (the model ' +
@@ -599,12 +605,12 @@ export default {
         'getting up) for that part of the shot, a final one until the shot ends. Never add motion the 3D does not have, ' +
         'never stretch a beat past where the 3D ends it: the script\'s words give the manner, `motion` gives the amount. Spend the words on WHO and WHAT things look like (cast, cars, place, light, sound) and on the ACTING: per shot, ' +
         'body language, gestures, expression and the manner of each movement, invented from the script and the beat\'s ' +
-        'emotion, never read off the grey figure; do not re-describe the camera or paths the video already carries. SCREEN POSITIONS come from each shot\'s ' +
+        'emotion, never read off the 3D figure; do not re-describe the camera or paths the video already carries. SCREEN POSITIONS come from each shot\'s ' +
         '`onScreen` (read off the 3D: who is left / centre / right), NEVER from the script\'s words when they disagree — ' +
         'a prompt that puts someone on the other side than the reference makes the model follow the text and mirror the ' +
         'shot. Name every character with its previz look from `castKey` ("the boy — the small blue figure in the ' +
-        'reference — …") so the model maps each grey figure to its character sheet, and every entry of `objects` the ' +
-        'same way ("the steam train — the long grey shape in the reference — matches its reference image"). When an `objects` entry has `details` ([{label, path}], its story-critical close-ups and "Interior:" views, already among its images), name each one by its label in the prompt of the shots that show it; an insert or close-up of that part, or a shot inside the object, uses that detail as its reference. Review the take, then assign_scene3d_take ' +
+        'reference — …") so the model maps each figure to its character sheet, and every entry of `objects` the ' +
+        'same way ("the steam train — the long black shape in the reference — matches its reference image"). When an `objects` entry has `details` ([{label, path}], its story-critical close-ups and "Interior:" views, already among its images), name each one by its label in the prompt of the shots that show it; an insert or close-up of that part, or a shot inside the object, uses that detail as its reference. Review the take, then assign_scene3d_take ' +
         '{ timelineId, clipIds, mediaPath } — it splits the take over the clips at its real cuts (generate_video already does ' +
         'this on its own when the take used this referenceVideo: its result says `scene3dTake`; only call it yourself to ' +
         'put a DIFFERENT take on the clips). Only that landing moves ' +

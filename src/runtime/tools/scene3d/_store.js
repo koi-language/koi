@@ -50,6 +50,7 @@ import { channel } from '../../io/channel.js';
 
 import { docDir } from '../../state/doc-root.js';
 import { readDocJson, stringifyDocJson } from '../../state/project-paths.js';
+import { withDialogueSpeech, persistDialogueSpeech } from './_dialogue-speech.js';
 const ASPECTS = {
   '16:9': [960, 540], '9:16': [540, 960], '1:1': [720, 720], '4:5': [720, 900],
   '4:3': [960, 720], '3:4': [720, 960], '21:9': [1120, 480], '2.39:1': [1148, 480],
@@ -116,6 +117,7 @@ export function relayShots(scene) {
 }
 
 export function writeScene(scene) {
+  persistDialogueSpeech(scene); // the lines stay put when cameras move
   relayShots(scene);
   scene.updatedAt = new Date().toISOString();
   _atomicWrite(scenePath(scene.id), scene);
@@ -345,7 +347,7 @@ export async function renderScene(scene, { shotIds = null, passes = ['beauty'], 
   // The builder reads a frozen snapshot, never the live file the GUI or
   // another tool might be rewriting mid-render.
   const snap = path.join(dir, `.snapshot-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`);
-  fs.writeFileSync(snap, JSON.stringify(scene), 'utf8');
+  fs.writeFileSync(snap, JSON.stringify(withDialogueSpeech(scene)), 'utf8');
   // Plan every shot first, then render: the set, cast and blocking are the
   // same for all shots — only the camera changes — so ONE Blender process
   // builds the world once and renders every camera (split in a few chunks
@@ -590,7 +592,7 @@ export async function bakeStill(sceneId, shotId, ms, { width, height } = {}) {
   if (_bakes.has(out)) return _bakes.get(out);
   const run = (async () => {
     const snap = path.join(dir, `.snapshot-still-${process.pid}-${key}.json`);
-    fs.writeFileSync(snap, JSON.stringify(scene), 'utf8');
+    fs.writeFileSync(snap, JSON.stringify(withDialogueSpeech(scene)), 'utf8');
     try {
       await runBuilder(['--scene', snap, '--shot', sh.id, '--out', `${out}.part.png`, '--still', String(Math.round(ms)),
         '--style', st, '--samples', '16', ...(w && h ? ['--width', String(w), '--height', String(h)] : [])]);
@@ -611,7 +613,7 @@ export async function bakeStill(sceneId, shotId, ms, { width, height } = {}) {
  */
 // Bump when the figure's geometry changes: a take's reference is then re-baked.
 // Not part of shotHash, or every generated take would read as out of date.
-const FIGURE_LOOK = 2;
+const FIGURE_LOOK = 3;
 // Bump when what the bake's .inframe.json reports changes (v2: props in frame
 // by their whole volume): the reference is then re-baked with it.
 const INFRAME_VERSION = 2;
@@ -631,24 +633,54 @@ export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height,
   if (_exists(out) && _exists(`${out}.inframe.json`)) return out;
   if (_bakes.has(out)) return _bakes.get(out);
   const run = (async () => {
-    const snap = path.join(dir, `.snapshot-bake-${process.pid}-${key}.json`);
-    const jf = `${snap}.jobs.json`;
-    fs.writeFileSync(snap, JSON.stringify(scene), 'utf8');
-    fs.writeFileSync(jf, JSON.stringify([{ shot: sh.id, out: `${out}.part.mp4`, fromMs, toMs }]), 'utf8');
-    try {
-      await runBuilder(['--scene', snap, '--jobs', jf, '--pass', 'beauty', '--style', st, '--samples', maxQuality ? '64' : '8',
-        ...(maxQuality ? ['--max-quality'] : []),
-        ...(flatSurfaces ? ['--flat-surfaces'] : []),
-        ...(w && h ? ['--width', String(w), '--height', String(h)] : [])], { heavy: true });
-      fs.renameSync(`${out}.part.mp4`, out);
-      return out;
-    } finally {
-      fs.rmSync(snap, { force: true });
-      fs.rmSync(jf, { force: true });
-    }
+    // The video reference only carries camera, placement and timing, never its
+    // look: 4 EEVEE samples render it clean (measured: same picture as 16, a
+    // frame in ~0.1 s). 64 took 16 minutes for a 17 s take; it must take
+    // seconds, like the live stage that draws the same scene in real time.
+    const samples = maxQuality ? 4 : 8;
+    await _batchBake(scene, dir, { st, samples, maxQuality, flatSurfaces, w, h },
+      { shot: sh.id, out: `${out}.part.mp4`, fromMs, toMs });
+    if (!_exists(`${out}.part.mp4`)) throw new Error(`scene3d bake: ${sh.id} ${fromMs}-${toMs} produced no video`);
+    fs.renameSync(`${out}.part.mp4`, out);
+    return out;
   })().finally(() => _bakes.delete(out));
   _bakes.set(out, run);
   return run;
+}
+
+// Windows of the SAME scene asked for together (a montage's clips going to
+// video) render in ONE Blender run: the world (set, cast, blocking) is built
+// once and only the camera changes per window. One run per window rebuilt
+// the whole scene each time, one after the other (a crowd scene: minutes).
+const _bakeBatches = new Map();
+
+function _batchBake(scene, dir, opt, job) {
+  const bkey = JSON.stringify([scene.id, opt]) + crypto.createHash('sha1').update(JSON.stringify(scene)).digest('hex');
+  let b = _bakeBatches.get(bkey);
+  if (!b) {
+    b = { jobs: [] };
+    b.done = new Promise((resolve) => setTimeout(resolve, 30)).then(async () => {
+      _bakeBatches.delete(bkey);
+      const tag = crypto.randomBytes(5).toString('hex');
+      const snap = path.join(dir, `.snapshot-bake-${process.pid}-${tag}.json`);
+      const jf = `${snap}.jobs.json`;
+      fs.writeFileSync(snap, JSON.stringify(withDialogueSpeech(scene)), 'utf8');
+      fs.writeFileSync(jf, JSON.stringify(b.jobs), 'utf8');
+      try {
+        await runBuilder(['--scene', snap, '--jobs', jf, '--pass', 'beauty', '--style', opt.st, '--samples', String(opt.samples),
+          ...(opt.maxQuality ? ['--max-quality'] : []),
+          ...(opt.flatSurfaces ? ['--flat-surfaces'] : []),
+          ...(opt.w && opt.h ? ['--width', String(opt.w), '--height', String(opt.h)] : [])],
+        { heavy: true, timeoutMs: Math.max(15, 8 * b.jobs.length) * 60 * 1000 });
+      } finally {
+        fs.rmSync(snap, { force: true });
+        fs.rmSync(jf, { force: true });
+      }
+    });
+    _bakeBatches.set(bkey, b);
+  }
+  b.jobs.push(job);
+  return b.done;
 }
 
 /** Who a bake's camera sees and where on screen: { characters: [{id, name,
@@ -688,6 +720,10 @@ function _gc(scene) {
   const groups = new Map();
   for (const f of files) {
     if (f.startsWith('.') || live.has(f)) continue;
+    // A take's reference (what was sent to the video model, joined from the
+    // bakes): the generated video and its info panel point at it for good.
+    // "take" is no shot id, so the next clean-up deleted it right away.
+    if (f.startsWith('take-')) continue;
     const m = /^(.+?)-([0-9a-f]{10})/.exec(f);
     if (!m) continue;
     if (!ids.has(m[1])) { fs.rmSync(path.join(dir, f), { force: true }); continue; }

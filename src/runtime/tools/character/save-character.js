@@ -213,6 +213,10 @@ function _normalize(ch, existing, fromSheetTool = false) {
     // TTS model slug to synthesize this character's voice with (provider-scoped
     // to the voice); null = let the audio pipeline pick a default.
     ttsModel: (_isStr(ch.ttsModel) && ch.ttsModel.trim()) ? ch.ttsModel.trim() : null,
+    // How the character is built as a toy figure in the 3D previz (build,
+    // skin, hair, headwear, clothes, shoes, accessories): every scene takes
+    // it from here. A save without it keeps the one the card has.
+    look: _isObj(ch.look) ? ch.look : (_isObj(existing?.look) ? existing.look : null),
     createdAt,
     updatedAt: now,
   };
@@ -226,7 +230,8 @@ export default {
     'Write a reusable CHARACTER entity to <project>/characters/<id>.json with STRUCTURED args (the character as an OBJECT, not a JSON string). ' +
     'A character is a persisted, reusable identity (a person, mascot, spokesperson…) the user can reference across storyboards, image/video prompts and audio. ' +
     'Use for BOTH creating new characters and updating existing ones — same call shape; the tool detects which and preserves createdAt across edits. ' +
-    'Call shape: { character: { id?, name, handle?, description?, backstory?, sex?, age?, height?, weight?, build?, photos?, voiceId?, sheet?, sheetCells?, ttsModel? } }. '
+    'Call shape: { character: { id?, name, handle?, description?, backstory?, sex?, age?, height?, weight?, build?, photos?, voiceId?, sheet?, sheetCells?, ttsModel?, look? } }. ' +
+    'character.look is how the character is built as a TOY FIGURE in the 3D previz (every scene uses it): { build: "man"|"woman"|"boy"|"girl"|"baby", skin: "#hex", hair: { style, color }, facialHair, headwear: { kind, color }, top: { kind, color, inner?, open?, sleeves? }, bottom: { kind, color }, shoes: { kind, color }, accessories: [{ kind, color }] } (the full lists are in the scene-3d skill). Write it from what the character really looks like (its description and its sheet) whenever you create or change a character; a save without it keeps the current one. '
     + 'Physical attributes surfaced as controls in the visor (all OPTIONAL): character.sex (short canonical string, e.g. "female" / "male" / "nonbinary"), character.age (years, number), character.height (cm, number), character.weight (kg, number), character.build (complexion, short canonical string, e.g. "slim" / "average" / "athletic" / "muscular" / "heavy"). ' +
     'Required: character.name (non-empty). ' +
     'character.id is OPTIONAL — a kebab-case slug that MUST match the on-disk filename; when omitted it is derived from the name. ' +
@@ -410,6 +415,13 @@ export default {
         }
       } catch { /* best-effort — @handle registration must never block a save */ }
     }
+
+    // Its look is how every previz scene builds it: a new / changed look
+    // reaches them now.
+    try {
+      const { syncCardModels } = await import('../scene3d/_card-models.js');
+      syncCardModels();
+    } catch { /* best effort */ }
 
     channel.log('save_character',
       `${existed ? 'updated' : 'created'} ${filePath} ` +
