@@ -669,6 +669,9 @@ function _normalize(sb, existing) {
       id: String(q.id),
       title: _isStr(q.title) ? q.title : '',
       sceneIds: (Array.isArray(q.sceneIds) ? q.sceneIds : []).filter((x) => have.has(x)),
+      // A sequence is an independent timeline: its own cast, sets, objects.
+      ...Object.fromEntries(['characters', 'locations', 'objects']
+        .filter((k) => Array.isArray(q[k])).map((k) => [k, q[k].filter(_isObj)])),
     }));
     if (seqs.length) out.sequences = seqs;
   }

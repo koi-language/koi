@@ -553,6 +553,8 @@ function _normalise(state) {
   // 'storyboard' = the story's own montage: every 3D shot of the
   // storyboard in script order, kept in sync both ways by scene3d.
   if (state.role === 'storyboard') out.role = 'storyboard';
+  // A story's montage is one per SEQUENCE: which one it is.
+  if (typeof state.sequenceId === 'string' && state.sequenceId.trim()) out.sequenceId = state.sequenceId.trim();
   return out;
 }
 
@@ -710,7 +712,7 @@ export function lastCanvas() {
  * `state` argument that follows the JSON schema documented at the top
  * of this file (id and timestamps are filled in for you).
  */
-export function createTimeline({ name, settings, clips, state, summary, storyboardId, role } = {}) {
+export function createTimeline({ name, settings, clips, state, summary, storyboardId, role, sequenceId } = {}) {
   const id = _newId();
   let toWrite;
   if (state && typeof state === 'object') {
@@ -724,6 +726,7 @@ export function createTimeline({ name, settings, clips, state, summary, storyboa
       clips: clips || [],
       storyboardId,
       role,
+      sequenceId,
     });
   }
   // Stamp the agent-supplied "what is this timeline for" onto the

@@ -9,7 +9,7 @@
 
 import fs from 'node:fs';
 import { storyboardPath } from './_store.js';
-import { ensureStoryTimeline, findStoryTimeline } from './_story-timeline.js';
+import { ensureStoryTimeline, findStoryTimeline, sequenceIdOfScene } from './_story-timeline.js';
 import { getTimeline, lastCanvas } from '../../state/timelines.js';
 import { readDocJson, stringifyDocJson } from '../../state/project-paths.js';
 import saveScene3d from './save-scene3d.js';
@@ -170,7 +170,7 @@ export default {
         addShots: [{ id: id3, startMs, durationMs, storyboardShotId: sbShot.id, camera }],
       });
       if (up?.success === false) return { success: false, error: up.error || 'add_story_shot3d: the 3D could not be updated.' };
-      const { timelineId } = ensureStoryTimeline(sbId);
+      const { timelineId } = ensureStoryTimeline(sbId, { sequenceId: sequenceIdOfScene(sbId, sbScene.id) });
       return { success: true, storyboardShotId: sbShot.id, sceneId: host.id, shotId: id3, timelineId };
     }
 
@@ -202,7 +202,7 @@ export default {
     if (!res?.scene?.id) return { success: false, error: res?.error || 'add_story_shot3d: the 3D could not be saved.' };
 
     // 3. On the montage, in story order (the new shot is the last one).
-    const { timelineId } = ensureStoryTimeline(sbId);
+    const { timelineId } = ensureStoryTimeline(sbId, { sequenceId: sequenceIdOfScene(sbId, sbScene.id) });
     return { success: true, storyboardShotId: sbShot.id, sceneId: res.scene.id, timelineId };
   },
 };

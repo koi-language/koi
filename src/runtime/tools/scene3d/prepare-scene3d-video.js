@@ -356,6 +356,38 @@ export async function _join(sceneId, parts) {
   }
 }
 
+/** The timeline's recorded voice under a take: every audio-track clip that
+ *  overlaps [startMs, startMs + takeMs], cut to the overlap and placed at its
+ *  offset in the take, mixed into one wav exactly the take's length (silence
+ *  where nothing plays). Null when no audio clip falls inside. Cached by
+ *  content, next to the take's reference video. */
+async function _takeVoice(tl, sceneId, startMs, takeMs) {
+  const end = startMs + takeMs;
+  const parts = (tl.clips || [])
+    .filter((c) => /^A\d+$/.test(String(c.track || '')) && c.path && fs.existsSync(c.path)
+      && c.startMs < end && c.startMs + c.durationMs > startMs)
+    .map((c) => {
+      const a = Math.max(startMs, c.startMs);
+      const b = Math.min(end, c.startMs + c.durationMs);
+      return { path: c.path, srcMs: (c.sourceInMs || 0) + (a - c.startMs), lenMs: b - a, atMs: a - startMs };
+    })
+    .filter((x) => x.lenMs >= 50);
+  if (!parts.length) return null;
+  const key = crypto.createHash('sha1').update(JSON.stringify([takeMs, parts])).digest('hex').slice(0, 10);
+  const out = path.join(renderDir(sceneId), `voice-${key}.wav`);
+  if (fs.existsSync(out)) return { path: out, clips: parts.length };
+  const args = ['-y'];
+  for (const x of parts) args.push('-ss', (x.srcMs / 1000).toFixed(3), '-t', (x.lenMs / 1000).toFixed(3), '-i', x.path);
+  const chains = parts.map((x, i) => `[${i}:a]aresample=48000,adelay=${Math.round(x.atMs)}:all=1[a${i}]`);
+  const mix = parts.length > 1
+    ? `${parts.map((_, i) => `[a${i}]`).join('')}amix=inputs=${parts.length}:normalize=0[m];[m]apad,atrim=0:${(takeMs / 1000).toFixed(3)}[out]`
+    : `[a0]apad,atrim=0:${(takeMs / 1000).toFixed(3)}[out]`;
+  args.push('-filter_complex', `${chains.join(';')};${mix}`, '-map', '[out]', '-ac', '2', '-c:a', 'pcm_s16le', `${out}.part.wav`);
+  await _run(await _ffmpeg(), args);
+  fs.renameSync(`${out}.part.wav`, out);
+  return { path: out, clips: parts.length };
+}
+
 /** Consecutive clips of one 3D set, end to end on one track, ≤ MAX_TAKE_MS. */
 function _groups(items, oneTake) {
   const out = [];
@@ -394,6 +426,7 @@ export default {
       timelineId: { type: 'string', description: 'Timeline id (default: the active one)' },
       clipIds: { type: 'array', items: { type: 'string' }, description: '3D clips to turn into video (default: all still in 3D)' },
       oneTake: { type: 'boolean', description: 'Join consecutive clips of one set into one take (default true). false only when the user asks for separate takes.' },
+      syncVoice: { type: 'boolean', description: 'Lip-sync the characters to the voice already on the timeline: per take, the audio clips under it are cut to the take and returned as `voiceTrack` (pass its path as `referenceAudio`). Only when the user asked for it.' },
     },
   },
 
@@ -527,6 +560,14 @@ export default {
         .filter((x) => x.track === first.track && x.startMs + x.durationMs <= first.startMs + 1)
         .sort((a, b) => b.startMs - a.startMs)[0];
       const clipIds = [...new Set(g.map((x) => x.clip.id))];
+      let voiceTrack = null;
+      if (params.syncVoice === true) {
+        try {
+          voiceTrack = await _takeVoice(tl, scene.id, first.startMs, takeMs);
+        } catch (e) {
+          channel.log('scene3d', `prepare_scene3d_video: cutting the timeline voice failed: ${e.message}`);
+        }
+      }
       notePendingTake(referenceVideo, timelineId, clipIds);
       takes.push({
         startMs: first.startMs,
@@ -545,6 +586,10 @@ export default {
         referenceImages: images,
         style: g[0].sb?.style || g[0].sb?.look || undefined,
         ...(prev && !isLivePath(prev.path) ? { previousClip: { clipId: prev.id, path: prev.path } } : {}),
+        ...(voiceTrack ? {
+          voiceTrack: voiceTrack.path,
+          voiceTrackRule: 'Lip-sync to this recording: it replaces the script dialogue. Never put the script lines in the prompt; the dialogue fields only say who speaks in each shot.',
+        } : {}),
       });
     }));
     takes.sort((a, b) => a.startMs - b.startMs);
@@ -560,7 +605,12 @@ export default {
       ...(failed.length ? { failed } : {}),
       next:
         'For EACH take (several → start them all with wait:false, then await): generate_video with `model` (always Seedance ' +
-        '2.5 reference-to-video), `referenceVideos: [referenceVideo]` (a 3D previz in the set\'s own colours: keep its camera moves, composition, ' +
+        'reference-to-video, the newest version), A take with `voiceTrack` (the user asked to lip-sync the voice already on the timeline): pass ' +
+        '`referenceAudio: voiceTrack`, a recording exactly the take\'s length. THE RECORDING REPLACES THE SCRIPT\'S DIALOGUE: never write any ' +
+        'line of the script (no quoted words, no paraphrase) in the prompt, even when the script has dialogue, because the recording may say ' +
+        'something else and the model would speak the text instead. Use the script\'s `dialogue` ONLY to know which character speaks in which ' +
+        'shot, and write: "<character> speaks the reference audio, lips in perfect sync with it, at its exact timing; nobody says anything ' +
+        'else". The words, voice, timing and emotion all come from the recording. Then `referenceVideos: [referenceVideo]` (a 3D previz in the set\'s own colours: keep its camera moves, composition, ' +
         'where every character stands, travels and faces, the timing, and its CUTS exactly, re-render it photographically; ' +
         'its figures\' BODY MOTION is a crude placeholder, never copied), ALL its ' +
         '`referenceImages` (who and where — never drop them), `duration: durationSec`, `aspectRatio`, and ONE prompt ' +

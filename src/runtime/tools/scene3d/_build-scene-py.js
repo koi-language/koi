@@ -5669,8 +5669,22 @@ if args.live:
             if c.get("shot") in _by_id:
                 v["shot"] = c.get("shot")
             v["ms"] = max(0.0, min(float(c.get("ms") or 0), float(DUR_MS)))
-            LIVE["clock"] = v["ms"]
-            LIVE["follow_at"] = time.time()
+            # A PARKED preview (its clip is not under the playhead: it waits
+            # on that clip's first frame) never takes the clock from the
+            # stage, which follows the real playhead. It did: leaving a live
+            # clip for a rendered one, the park froze the stage for 0.5 s.
+            if c.get("park") and LIVE["stage"] and any(c_ not in LIVE["views"] and c_ not in LIVE.get("ctl", set()) for c_ in LIVE["clients"]):
+                # The clock goes back to the stage NOW: the preview's last
+                # live follow would otherwise keep it for 0.5 s more, and the
+                # stage stood still that long right after the cut.
+                LIVE["follow_at"] = 0.0
+                LIVE["clock"] = LIVE["stage_ms"]
+                LIVE["time_at"] = time.time()
+            else:
+                LIVE["clock"] = v["ms"]
+                if not c.get("park"):
+                    LIVE["follow_at"] = time.time()
+                LIVE["time_at"] = time.time()
             if not fresh and before == (v["shot"], ms_to_frame(v["ms"]), ms_to_frame(v["ms"])):
                 return False
         elif k == "size" and conn in LIVE["views"]:
@@ -5789,6 +5803,7 @@ if args.live:
                     and abs(new_ms - (LIVE["clock"] or 0)) < 4.0):
                 return False  # sub-frame jitter (see follow)
             LIVE["stage_ms"] = new_ms
+            LIVE["time_at"] = time.time()
             # ONE owner for the clock: while the timeline preview is being
             # fed, it alone sets the time. The stage sends the same playhead
             # later (throttled), so the two interleaved and the clock went
@@ -6092,10 +6107,23 @@ if args.live:
             # Stage and timeline preview share ONE world and ONE clock; the
             # stage's dollhouse cut lives on its own view layer.
             if stage_on:
-                if LIVE["stage_shot"] in _by_id and LIVE["stage_shot"] not in LIVE["paths"]:
-                    _cam_path(LIVE["stage_shot"])  # frame_set: never inside the draw callback
-                if LIVE["stage_shot"] in _by_id and LIVE["stage_shot"] not in LIVE.setdefault("skeys", {}):
-                    LIVE["skeys"][LIVE["stage_shot"]] = _shot_keys(LIVE["stage_shot"])
+                # A shot's drawn camera path and its keys are sampled frame by
+                # frame (frame_set over the whole shot: up to ~1 s on a full
+                # set). Done the moment the playhead crossed into a shot, the
+                # stage froze at every cut while scrubbing or playing. Only
+                # while the clock rests: the shot under it first, then the
+                # rest of the scene's shots, one per tick, so a later cut
+                # finds its path ready. Both are overlays: drawn when there.
+                if time.time() - LIVE.get("time_at", 0.0) > 0.35:
+                    skeys = LIVE.setdefault("skeys", {})
+                    sid_ = LIVE["stage_shot"] if LIVE["stage_shot"] in _by_id else None
+                    todo = [sid_] if sid_ and (sid_ not in LIVE["paths"] or sid_ not in skeys) else \
+                        [x for x in ORDER if x in CAMS and (x not in LIVE["paths"] or x not in skeys)][:1]
+                    for x in todo:
+                        if x not in LIVE["paths"]:
+                            _cam_path(x)  # frame_set: never inside the draw callback
+                        elif x not in skeys:
+                            skeys[x] = _shot_keys(x)
                 _stage_cutaway(True)
             # The scene's light rig is built on first use (it moves the
             # frame, so it runs here, before the clock frame is set).

@@ -40,13 +40,44 @@ function _writeJson(fp, obj) {
   fs.renameSync(tmp, fp);
 }
 
-/** Id of the storyboard's montage timeline, or null. */
-export function findStoryTimeline(storyboardId) {
-  if (!storyboardId) return null;
+/**
+ * The story's sequences, each with its scenes, in story order — the same
+ * partition the visor's Explorer shows: a scene no sequence names joins the
+ * sequence of the scene before it (the first sequence at the start); a story
+ * without sequences is one.
+ * @returns {{ id: string, title: string, sceneIds: string[] }[]}
+ */
+export function storySequences(sb) {
+  const have = new Set((sb?.scenes || []).map((sc) => sc?.id).filter(Boolean));
+  const used = new Set();
+  const seqs = [];
+  for (const q of Array.isArray(sb?.sequences) ? sb.sequences : []) {
+    if (!q || typeof q !== 'object' || q.id == null) continue;
+    const ids = (Array.isArray(q.sceneIds) ? q.sceneIds : []).map(String).filter((x) => have.has(x) && !used.has(x) && used.add(x));
+    seqs.push({ id: String(q.id), title: typeof q.title === 'string' ? q.title : '', sceneIds: ids });
+  }
+  if (!seqs.length) seqs.push({ id: 'seq1', title: '', sceneIds: [] });
+  let into = seqs[0];
+  for (const sc of sb?.scenes || []) {
+    const mine = seqs.find((q) => q.sceneIds.includes(sc.id));
+    if (mine) into = mine;
+    else into.sceneIds.push(sc.id);
+  }
+  return seqs;
+}
+
+/** Id of the sequence that holds the story scene [sbSceneId]. */
+export function sequenceIdOfScene(storyboardId, sbSceneId) {
+  const seqs = storySequences(_readJson(storyboardPath(storyboardId)));
+  return (seqs.find((q) => q.sceneIds.includes(sbSceneId)) || seqs[0])?.id || null;
+}
+
+/** Every montage of the story: [{ id, sequenceId|null, createdAt }]. */
+function _storyTimelines(storyboardId) {
   const dir = path.join(docDir('timelines'));
   let files = [];
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return null; }
-  let best = null;
+  const out = [];
   for (const f of files) {
     const fp = path.join(dir, f);
     let raw;
@@ -61,14 +92,38 @@ export function findStoryTimeline(storyboardId) {
       tl = _readJson(fp);
     }
     if (!tl) {
-      if (/"role"\s*:\s*"storyboard"/.test(raw)) return f.slice(0, -5);
+      // Unreadable now: counted (never "not found", see above), its
+      // sequence read off the raw text.
+      if (/"role"\s*:\s*"storyboard"/.test(raw)) {
+        const m = raw.match(/"sequenceId"\s*:\s*"([^"]+)"/);
+        out.push({ id: f.slice(0, -5), sequenceId: m ? m[1] : null, createdAt: '' });
+      }
       continue;
     }
     if (tl?.role === 'storyboard' && tl.storyboardId === storyboardId) {
-      if (!best || String(tl.createdAt || '') < String(best.createdAt || '')) best = tl;
+      out.push({ id: tl.id, sequenceId: typeof tl.sequenceId === 'string' ? tl.sequenceId : null, createdAt: String(tl.createdAt || '') });
     }
   }
-  return best?.id || null;
+  return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+/**
+ * Id of a story's montage timeline, or null. Each SEQUENCE of the story has
+ * its own; [sequenceId] omitted = the first sequence's. A montage made
+ * before sequences had timelines (no sequenceId) belongs to the first one.
+ */
+export function findStoryTimeline(storyboardId, sequenceId = null) {
+  if (!storyboardId) return null;
+  const all = _storyTimelines(storyboardId);
+  if (!all) return null;
+  const sb = _readJson(storyboardPath(storyboardId));
+  const first = storySequences(sb)[0]?.id;
+  const seq = sequenceId || first;
+  const own = all.find((t) => t.sequenceId === seq);
+  if (own) return own.id;
+  // The story's old single montage: the first sequence's.
+  if (seq === first) return all.find((t) => !t.sequenceId)?.id || null;
+  return null;
 }
 
 /** Linked 3D shots in script order: [{ sbScene, sbShot, scene, shot }]. */
@@ -114,7 +169,7 @@ const _isPreviz = (p, sceneId) => isLivePath(p) || (typeof p === 'string' && p.s
  * Create (when missing and `create`) and re-lay the storyboard's montage.
  * @returns {{ timelineId: string|null, changed: boolean }}
  */
-export function ensureStoryTimeline(storyboardId, { create = true } = {}) {
+export function ensureStoryTimeline(storyboardId, { create = true, sequenceId = null } = {}) {
   const sb = _readJson(storyboardPath(storyboardId));
   if (!sb) return { timelineId: null, changed: false };
   // The story's order may have changed: cameras follow it along the action.
@@ -123,8 +178,40 @@ export function ensureStoryTimeline(storyboardId, { create = true } = {}) {
     const scene = readScene(meta.id);
     if (scene && relayShots(scene).length) writeScene(scene);
   }
-  const items = _scriptOrder(sb);
-  let id = findStoryTimeline(storyboardId);
+  // ONE montage per sequence: every sequence's is kept laid (a change in
+  // the script can move shots between them); the one asked for is returned
+  // (none asked: the first sequence's).
+  const seqs = storySequences(sb);
+  const all = _scriptOrder(sb);
+  let changed = false;
+  let asked = null;
+  // Read before any re-lay: a scene moving from one sequence to another is
+  // dropped by the first re-lay and picked up from this snapshot by its new one.
+  const snap = _allClips(storyboardId);
+  for (const seq of seqs) {
+    const r = _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { create });
+    changed = changed || r.changed;
+    if (seq.id === (sequenceId || seqs[0].id)) asked = r.timelineId;
+  }
+  return { timelineId: asked, changed };
+}
+
+/** Every montage clip of the story's timelines, by shot key: { clip, tl }. */
+function _allClips(storyboardId) {
+  const out = new Map();
+  for (const t of _storyTimelines(storyboardId) || []) {
+    const tl = getTimeline(t.id);
+    for (const c of (tl?.clips || []).filter(_managed)) {
+      for (const k of _keys(c)) if (!out.has(k)) out.set(k, { clip: c, tl });
+    }
+  }
+  return out;
+}
+
+function _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { create }) {
+  const inSeq = new Set(seq.sceneIds);
+  const items = all.filter((it) => inSeq.has(it.sbScene.id));
+  let id = findStoryTimeline(storyboardId, seq.id);
   if (!id) {
     // A story with no 3D shot yet still gets its (empty) montage: the visor
     // shows the timeline and the stage from the start.
@@ -137,16 +224,26 @@ export function ensureStoryTimeline(storyboardId, { create = true } = {}) {
     const canvas = w && h
       ? { fps: first.fps, width: even(w), height: even(h), projectWidth: even(w), projectHeight: even(h) }
       : lastCanvas();
+    const seqName = seq.title || `${sb.name || 'Story'} ${seqs.indexOf(seq) + 1}`;
     id = createTimeline({
-      name: sb.name || 'Storyboard',
+      name: seqName,
       storyboardId,
       role: 'storyboard',
-      summary: `Montage of the storyboard "${sb.name || storyboardId}": every 3D shot in script order`,
+      sequenceId: seq.id,
+      summary: `Sequence "${seqName}" of the story "${sb.name || storyboardId}": the 3D shots of its scenes in script order`,
       settings: { videoTracks: 2, audioTracks: 2, ...canvas },
     }).id;
   }
   const tl = getTimeline(id);
   if (!tl) return { timelineId: null, changed: false };
+  // The story's old single montage, now the first sequence's: say so. Its
+  // name is the sequence's (it shows in the media drawer as the sequence).
+  const name = seq.title || `${sb.name || 'Story'} ${seqs.indexOf(seq) + 1}`;
+  if (tl.sequenceId !== seq.id || tl.name !== name) {
+    tl.sequenceId = seq.id;
+    tl.name = name;
+    updateTimeline(id, tl);
+  }
   // A montage made without a canvas (empty story, older build): give it one.
   const st = tl.settings || {};
   if (!((st.projectWidth ?? st.width) > 0 && (st.projectHeight ?? st.height) > 0)) {
@@ -156,6 +253,20 @@ export function ensureStoryTimeline(storyboardId, { create = true } = {}) {
   const old = new Map();
   for (const c of (tl.clips || []).filter(_managed)) for (const k of _keys(c)) if (!old.has(k)) old.set(k, c);
   const others = (tl.clips || []).filter((c) => !_managed(c));
+  const own = new Set(old.values());
+  // A scene that came from another sequence brings its clips (its generated
+  // takes, with their linked sound) from that sequence's montage.
+  for (const it of items) {
+    const k = `${it.scene.id}/${it.shot.id}`;
+    if (old.has(k) || !snap.has(k) || snap.get(k).tl.id === id) continue;
+    const { clip, tl: from } = snap.get(k);
+    for (const kk of _keys(clip)) if (!old.has(kk)) old.set(kk, clip);
+    if (clip.linkId) for (const o of from.clips || []) if (!_managed(o) && o.linkId === clip.linkId && !others.includes(o)) others.push(o);
+  }
+  // And a scene that left for another sequence takes its linked sound along.
+  const gone = new Set();
+  for (const c of own) if (!inSeq.has(String(c.scene3d?.storyboardSceneId ?? '')) && c.scene3d?.storyboardSceneId && c.linkId) gone.add(c.linkId);
+  for (let j = others.length - 1; j >= 0; j--) if (gone.has(others[j].linkId)) others.splice(j, 1);
   const frozen = [...new Set(old.values())].filter((c) => c.locked === true);
   // The next start at or after [from] where [dur] ms fit between locked clips.
   const freeStart = (from, dur) => {
@@ -236,8 +347,9 @@ export function ensureStoryTimeline(storyboardId, { create = true } = {}) {
     for (const o of others) if (o.linkId === c.linkId) o.startMs += d;
   }
   _durationsFromMontage(storyboardId, sb, items);
+  const before = (tl.clips || []).filter((c) => !_managed(c)).length;
   const strip = (cs) => JSON.stringify(cs.map((c) => [c.id, c.path, c.startMs, c.durationMs, c.sourceInMs, c.sourceTotalMs, c.scene3d]));
-  if (strip([...new Set(old.values())].sort((a, b) => a.startMs - b.startMs)) === strip(placed)) return { timelineId: id, changed: false };
+  if (others.length === before && strip([...own].sort((a, b) => a.startMs - b.startMs)) === strip(placed)) return { timelineId: id, changed: false };
   updateTimeline(id, { ...tl, clips: [...others, ...placed] });
   return { timelineId: id, changed: true };
 }

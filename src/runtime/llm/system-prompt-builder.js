@@ -597,6 +597,30 @@ export async function buildWorkingAreaBlock() {
           } catch { /* malformed JSON or fs error — fall through silently */ }
         }
 
+        // The story's SELECTED SEQUENCE: each sequence is its own timeline,
+        // cast and sets. Whatever the user asks to build or change goes
+        // there unless they name another one.
+        if (active.type === 'storyboard' && typeof active.path === 'string') {
+          try {
+            const { storySequences, findStoryTimeline } = await import('../tools/scene3d/_story-timeline.js');
+            const _sb = readDocJson(active.path);
+            const _seqs = storySequences(_sb);
+            const _i = Math.max(0, _seqs.findIndex((q) => q.id === active.activeSequence));
+            const _q = _seqs[_i];
+            if (_q && _seqs.length > 0) {
+              const _tl = findStoryTimeline(_sb.id, _q.id);
+              const _names = (xs) => [...new Set(xs.filter(Boolean))].join(', ') || 'none yet';
+              // Its own rosters (the first sequence without them: the story's).
+              const _own = (k) => (Array.isArray(_q[k]) ? _q[k] : (_i === 0 && Array.isArray(_sb[k]) ? _sb[k] : []));
+              const _cast = _names(_own('characters').map((c) => c?.name));
+              const _sets = _names(_own('locations').map((c) => c?.name));
+              lines.push('');
+              lines.push(`**Selected sequence**: ${_i + 1} of ${_seqs.length}, id \`${_q.id}\`${_q.title ? ` "${_q.title}"` : ''}; scenes: ${_q.sceneIds.map((x) => `\`${x}\``).join(', ') || 'none yet'}; cast: ${_cast}; sets: ${_sets}${_tl ? `; its timeline \`${_tl}\`` : ''}.`);
+              lines.push('A story is a set of sequences and each sequence is an INDEPENDENT timeline: its own scenes, its own cast (`sequences[].characters`), its own sets (`sequences[].locations`) and objects (`sequences[].objects`), same shapes as the story rosters. Anything the user asks to build, add or change (scenes, shots, actors, sets, 3D, video, sound) goes INTO THIS SEQUENCE unless they name another: new scenes go in its sceneIds, a new actor or set goes in its rosters AND the story roster (the union of all sequences), via update_storyboard set: { sequences: [...full array...] }; get_scene3d and the montage take its sequenceId. Never use another sequence\'s actors or sets in it unless the user says so.');
+            }
+          } catch { /* story not on disk */ }
+        }
+
         // Storyboard on its TIMELINE view: every scene in 3D beside the
         // montage. "Este plano / la cámara / que entre antes" = the 3D shot
         // the user picked (or the montage as a whole).

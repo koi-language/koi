@@ -27,6 +27,7 @@ export default {
       storyboardId: { type: 'string', description: 'List only scenes linked to this storyboard' },
       markPending: { type: 'boolean', description: 'Internal (visor): false = status check only, do not mark shots as being built.' },
       storyTimeline: { type: 'boolean', description: 'With storyboardId: also create / re-lay the storyboard\'s montage timeline (every 3D shot in script order) and return its id.' },
+      sequenceId: { type: 'string', description: 'With storyTimeline: the story SEQUENCE whose montage to return (each sequence has its own timeline; omitted = the first sequence).' },
     },
   },
 
@@ -41,7 +42,7 @@ export default {
         const pv = previzDirective(refreshPrevizFlags(params.storyboardId, { markPending: params.markPending !== false }));
         let montage = {};
         if (params.storyTimeline) {
-          const { timelineId } = ensureStoryTimeline(params.storyboardId);
+          const { timelineId } = ensureStoryTimeline(params.storyboardId, { sequenceId: params.sequenceId || null });
           if (timelineId) {
             montage = {
               storyTimelineId: timelineId,

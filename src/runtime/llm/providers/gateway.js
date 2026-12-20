@@ -2592,6 +2592,10 @@ export class GatewayVideoGen extends BaseVideoGen {
         model: resolvedModel,
         video_url: videoUrl,
         audio_url: audioUrl,
+        // The source's length, for models that regenerate the take.
+        ...(Number(opts.durationSeconds) > 0 ? { duration: Number(opts.durationSeconds) } : {}),
+        // ...and its resolution, which the regenerated take keeps.
+        ...(typeof opts.resolution === 'string' ? { resolution: opts.resolution } : {}),
       }),
       signal: _stallSignal(opts.abortSignal, _MEDIA_SUBMIT_TIMEOUT_MS),
     });

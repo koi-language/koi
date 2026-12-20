@@ -68,6 +68,27 @@ async function _extractAudioForTranscribe(videoPath) {
   return out;
 }
 
+// The sound of a video at full quality (44.1 kHz, 192 kbps AAC), for the
+// models that re-voice or clean it: a clip's audio can be a video's own
+// track, and those models take audio. Returns the temp path; caller unlinks.
+async function _extractAudioFull(videoPath) {
+  const { ensureFfmpeg } = await import('../../media/ffmpeg-installer.js');
+  const { spawn } = await import('child_process');
+  const bins = await ensureFfmpeg();
+  const out = path.join(os.tmpdir(), `koi-voice-src-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.m4a`);
+  await new Promise((resolve, reject) => {
+    const proc = spawn(bins.ffmpeg, ['-hide_banner', '-y', '-i', videoPath, '-vn', '-ar', '44100', '-c:a', 'aac', '-b:a', '192k', out]);
+    let err = '';
+    proc.stderr.on('data', (d) => { err += d.toString(); });
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg audio extraction failed (exit ${code}): ${err.slice(-400)}`));
+    });
+  });
+  return out;
+}
+
 const generateAudioAction = {
   type: 'generate_audio',
   intent: 'generate_audio',
@@ -342,12 +363,15 @@ const generateAudioAction = {
       if (!fs.existsSync(src)) return { success: false, error: `generate_audio: audioFile not found: ${src}` };
       const voice = isolate ? undefined : (voiceOverride || action.voice);
       channel.log('audio', `generate_audio (${mode}): ${resolved.provider}/${resolved.model}${isolate ? '' : `, voice=${voice}`}, src=${src}`);
+      // A video (a clip's sound can be its video's own track): send its audio.
+      const fromVideo = _TRANSCRIBE_VIDEO_EXTS.includes(path.extname(src).toLowerCase());
+      const sendPath = fromVideo ? await _extractAudioFull(src) : src;
       let result;
       try {
-        result = await instance.changeVoice(fs.readFileSync(src), {
+        result = await instance.changeVoice(fs.readFileSync(sendPath), {
           ...(voice ? { voice } : {}),
           ...(isolate ? { isolate: true } : {}),
-          sourceFilename: path.basename(src),
+          sourceFilename: path.basename(sendPath),
           ...(typeof action.seed === 'number' ? { seed: action.seed } : {}),
           ...(action.extraParams || action.extra_params ? { extraParams: action.extraParams || action.extra_params } : {}),
           ...(_onStatus ? { onStatus: _onStatus } : {}),
@@ -355,6 +379,8 @@ const generateAudioAction = {
       } catch (err) {
         channel.log('audio', `generate_audio (${mode}) failed: ${err?.message || err}`);
         throw err;
+      } finally {
+        if (fromVideo) { try { fs.unlinkSync(sendPath); } catch {} }
       }
       const fmt = result.format || 'mp3';
       const requestedSaveTo = action.saveTo ? path.resolve(action.saveTo) : null;

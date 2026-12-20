@@ -1669,6 +1669,11 @@ const generateVideoAction = {
       endFrame: action.endFrame || null,
       referenceImagePaths: Array.isArray(action.referenceImages) ? action.referenceImages : [],
       referenceVideoPaths: Array.isArray(action.referenceVideos) ? action.referenceVideos : [],
+      // The audio the model listened to (lip-sync voice, sound bed): shown
+      // among the take's references in the info panel.
+      ...(typeof action.referenceAudio === 'string' && action.referenceAudio.trim()
+        ? { referenceAudioPath: action.referenceAudio.trim() }
+        : {}),
       shotCount: shots?.length || numShots || 1,
       saveTo: action.saveTo || null,
       // Forwarded to MediaLibrary.save({summary}) → per-session ledger.
@@ -2552,7 +2557,7 @@ async function _runHybridExtendChain({
 /** Probe the duration (in seconds, float) of a video file. Tries
  *  ffprobe first, falls back to ffmpeg's stderr-summary `Duration:`
  *  line. Returns NaN on failure so the caller can decide what to do. */
-async function _probeVideoDurationSec(filePath) {
+export async function _probeVideoDurationSec(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return NaN;
   let bins = null;
   try { bins = await _ensureFfmpegForProbe(); } catch { return NaN; }
@@ -2705,7 +2710,7 @@ export async function _reconcileExtendOutput({
 
 /** Probe a video's width/height/fps via ffprobe. Returns null when any
  *  field is missing — the caller falls back to a default spec. */
-async function _probeVideoSpec(filePath) {
+export async function _probeVideoSpec(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   let bins = null;
   try { bins = await _ensureFfmpegForProbe(); } catch { return null; }
