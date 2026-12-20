@@ -71,6 +71,7 @@ const _CATEGORY_ALIASES = {
   audio_tts: ['tts'],
   audio_voice_clone: ['voice_clone', 'voice-clone'],
   audio_voice_change: ['voice_change', 'voice-change', 'voice-changer'],
+  audio_isolation: ['audio-isolation', 'audio_isolation', 'isolation', 'voice-isolation'],
   audio_transcription: ['transcribe', 'transcription'],
   image_background_removal: ['background-removal', 'background_removal', 'bg-remove', 'rembg'],
   image_upscaling: ['upscale', 'upscaling', 'upscaler'],
@@ -172,6 +173,7 @@ export function wantedCategoryFor(mediaKind, req = {}) {
       : kind === 'transcribe' ? 'audio_transcription'
       : kind === 'voice-clone' ? 'audio_voice_clone'
       : kind === 'voice-change' ? 'audio_voice_change'
+      : kind === 'audio-isolation' ? 'audio_isolation'
       : kind === 'music' ? 'audio_music'
       : kind === 'sfx' ? 'audio_sfx'
       : 'audio_tts';
@@ -717,6 +719,7 @@ function _resolveVideoBucketAndPool(models, req) {
  *   • `kind: 'transcribe'`  → audio_transcription
  *   • `kind: 'voice-clone'` → audio_voice_clone
  *   • `kind: 'voice-change'`→ audio_voice_change
+ *   • `kind: 'audio-isolation'`→ audio_isolation
  *   • `kind: 'music'`       → audio_music
  *   • `kind: 'sfx'`         → audio_sfx
  */
@@ -727,6 +730,7 @@ export function pickAudioModel(models, req = {}) {
     kind === 'transcribe' ? 'audio_transcription' :
     kind === 'voice-clone' ? 'audio_voice_clone' :
     kind === 'voice-change' ? 'audio_voice_change' :
+    kind === 'audio-isolation' ? 'audio_isolation' :
     kind === 'music' ? 'audio_music' :
     kind === 'sfx' ? 'audio_sfx' :
     'audio_tts';

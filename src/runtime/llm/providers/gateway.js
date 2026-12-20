@@ -1704,6 +1704,8 @@ export class GatewayAudioGen extends BaseAudioGen {
   /** Speech-to-speech: [audioBuffer] re-spoken by `opts.voice`, same timing
    *  and acting. Uploads the source to fal storage, then runs the model.
    *  Returns { audio: Buffer, format, model, creditsCost? }. */
+  /** Voice change, or with `opts.isolate` audio isolation (the voice kept,
+   *  background removed): same upload + bytes-back contract. */
   async changeVoice(audioBuffer, opts = {}) {
     if (!Buffer.isBuffer(audioBuffer)) {
       throw new Error('changeVoice: audioBuffer must be a Buffer');
@@ -1717,7 +1719,7 @@ export class GatewayAudioGen extends BaseAudioGen {
           throw e;
         }
       }),
-      { kind: 'voice-change', label: opts.label },
+      { kind: opts.isolate ? 'audio-isolation' : 'voice-change', label: opts.label },
     );
     const filename = opts.sourceFilename || 'source.mp3';
     const uploadHeaders = { ...getAuthHeaders() };
@@ -1733,7 +1735,7 @@ export class GatewayAudioGen extends BaseAudioGen {
       throw new Error(`Gateway audio upload error (${uploadRes.status}): ${body}`);
     }
     const { url: audioUrl } = await uploadRes.json();
-    const res = await fetch(`${getGatewayBase()}/media/audio/voice-change`, {
+    const res = await fetch(`${getGatewayBase()}/media/audio/${opts.isolate ? 'isolate' : 'voice-change'}`, {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify({
@@ -1748,7 +1750,7 @@ export class GatewayAudioGen extends BaseAudioGen {
     await throwIfQuotaExceeded(res);
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`Gateway voice-change error (${res.status}): ${body}`);
+      throw new Error(`Gateway ${opts.isolate ? 'audio-isolation' : 'voice-change'} error (${res.status}): ${body}`);
     }
     const audio = Buffer.from(await res.arrayBuffer());
     const ct = res.headers.get('content-type') || 'audio/mpeg';
