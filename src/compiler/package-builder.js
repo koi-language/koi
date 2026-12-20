@@ -94,6 +94,39 @@ export interface KoiCallOptions {
   onEvent?: (event: KoiEvent) => void;
   /** Answer the agent's questions. Return null/undefined to let it decide on its own. */
   onQuestion?: (question: KoiQuestion) => unknown | Promise<unknown>;
+  /** The conversation this call belongs to, one per person: the agent starts from its earlier turns and the call adds its own. */
+  session?: KoiSession;
+}
+
+export interface KoiSessionTurn {
+  at: string;
+  /** What came in. */
+  input: string;
+  /** What the agent did with its tools, one line per action, with how it went. */
+  did: string[];
+  /** What it answered. */
+  said: string;
+}
+
+export interface KoiSessionState {
+  version: 1;
+  id: string;
+  turns: KoiSessionTurn[];
+}
+
+export interface KoiSession {
+  /** Who it is, as the caller verified it (never taken from the message). */
+  id: string;
+  /** What came in, as the turn will remember it. Default: the call's args. */
+  input?: string;
+  /** The saved session, or null for a new one. */
+  load?: () => KoiSessionState | null | undefined | Promise<KoiSessionState | null | undefined>;
+  /** Keep the session: called when the call ends (also when it fails), with this call's turn added. */
+  save?: (state: KoiSessionState) => unknown | Promise<unknown>;
+  /** A folder of this session alone: its memory vault (add_memory / recall_memory). */
+  dir?: string;
+  /** How many turns to keep. Default: all. */
+  maxTurns?: number;
 }
 
 export interface KoiEvent {

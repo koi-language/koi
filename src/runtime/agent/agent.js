@@ -14,7 +14,8 @@ import { ContextMemory, classifyFeedback } from '../state/context-memory.js';
 import { channel } from '../io/channel.js';
 import { isNonInteractive, isExitOnComplete } from '../util/interactivity.js';
 import { isFixedKoiApiKey, koiApiUrl } from '../api/koi-api.js';
-import { getCallLimits, KoiCallError, KoiStepLimitError } from './call-limits.js';
+import { getCallLimits, getCallSession, KoiCallError, KoiStepLimitError } from './call-limits.js';
+import { sessionMessages } from './call-session.js';
 
 // Per-async-context call stack: each parallel branch has its own isolated stack,
 // so concurrent delegates to the same agent don't produce false "infinite loop" errors.
@@ -1642,6 +1643,16 @@ export class Agent {
 
     if (memoryState) {
       contextMemory.restore(memoryState);
+    }
+
+    // A SESSION OF A LIBRARY CALL (library.js, `options.session`): the agent the caller called (never a delegate it
+    // starts) begins with the session's earlier turns, each what came in, what the agent did and what it answered,
+    // and leaves this run's for the call to save. The rest of a call from code stays amnesic, as before.
+    const _callSession = isDelegate ? getCallSession() : null;
+    if (_callSession && !_callSession.claimed && _callSession.agent === this) {
+      _callSession.claimed = true;
+      for (const m of sessionMessages(_callSession.state)) contextMemory._buffer.push(m);
+      _callSession.run = { contextMemory, session, bufferStart: contextMemory._buffer.length };
     }
 
     // Conversation restore. Two cases:

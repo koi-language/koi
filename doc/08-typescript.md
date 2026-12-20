@@ -61,10 +61,41 @@ const orders = await OrderClerk.processInbox(
 | `autoApprove` | approve shell commands, file writes and paid media without asking; by default they are denied |
 | `onEvent` | everything the agent does: `progress`, `action`, `output`, `status`, `question`, `answer`, `log` |
 | `onQuestion` | answer the agent's questions; return `null` to let it decide on its own |
+| `session` | the conversation this call belongs to, one per person you talk to (below) |
 
 A call never prints to the terminal and never waits for a user. When the agent asks something and there is no
 `onQuestion` (or it returns `null`), the agent is told to decide with sensible defaults and say what it assumed.
 A permission request without `autoApprove` is denied, and the agent continues without that action.
+
+## Sessions: one memory per person
+
+A call starts from a clean conversation, so an agent called once per message (a front desk answering WhatsApp, a
+support bot) forgets what it did a message ago. Give each person a session and the agent starts every call with that
+person's earlier turns: what came in, what it did with its tools and how each action went, and what it answered.
+The actions are the point: a plain chat log says «contacts created» and loses that a meeting was still to be booked.
+
+```ts
+const reply = await Desk.route(args, {
+  session: {
+    id: `whatsapp:${verifiedNumber}`,      // who it is, as YOU verified it, never taken from the message
+    input: text,                           // what came in, as the turn will remember it (default: the args)
+    load: () => store.get(id),             // the saved session, or null for a new one
+    save: (state) => store.put(id, state), // called when the call ends, with this call's turn added
+    dir: `/var/sessions/${hash(id)}`,      // optional: a folder of this session alone, its memory vault
+    maxTurns: 40,                          // optional: how many turns to keep (all, when not set)
+  },
+});
+```
+
+- Koi keeps nothing itself: `load` and `save` put the session where you want (a database row, a file). The state is
+  plain JSON: `{ version: 1, id, turns: [{ at, input, did: [string], said }] }`.
+- Only the agent you call gets the session; the agents it delegates to still start clean.
+- The turn is saved even when the call fails or times out, so what was already done is not done again.
+- With `dir`, that folder is the session's own memory vault: `add_memory` and `recall_memory` read and write that
+  person's notes only, even while other sessions run at the same time. Keep the folder (or pack it with the
+  session) if the notes must survive a restart.
+- Sessions of different people can run at once. Two calls of the SAME session at once would each save their own turn
+  over the other's: run one person's calls one after another.
 
 ## Errors
 
@@ -77,6 +108,7 @@ A call rejects with an error that has a `code`:
 | `KOI_MAX_STEPS` | the agent reached `maxSteps` without finishing |
 | `KOI_AGENT_FAILED` | the agent gave up (repeated errors); the message says why |
 | `KOI_NO_PROVIDER` | no model key is configured (see [Models](09-models.md)) |
+| `KOI_BAD_SESSION` | `session` was given without an `id` |
 
 ```ts
 try {

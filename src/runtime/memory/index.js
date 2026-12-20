@@ -40,8 +40,9 @@ import { resolveVault } from './vault.js';
 import { makeEmbeddingAdapter } from './embedding.js';
 import * as eventLog from './event-log/index.js';
 import * as eventTypes from './event-log/types.js';
+import { getCallSession } from '../agent/call-limits.js';
 
-let _state = {
+let _defaultState = {
   initialized: false,
   vaultRoot: null,
   vaultSource: null,    // 'project' | 'global'
@@ -70,6 +71,21 @@ let _state = {
  * @param {boolean} [opts.create=true]     Auto-create project vault if missing.
  * @returns {Promise<{vaultRoot: string, vaultSource: string, created: boolean}>}
  */
+// One memory per SESSION (library calls with `options.session.dir`): each session folder is its own vault, so the
+// notes of one person are never read or written while another one's call runs. Outside a session, the process's
+// own vault (KOI_PROJECT_ROOT), as before.
+const _sessionStates = new Map(); // session dir → state
+const _uninitialized = () => ({ initialized: false, vaultRoot: null, vaultSource: null, config: null, sessionId: null, snapshot: null, snapshotMtime: null, retrievedThisSession: new Map(), promoteCache: new Map() });
+function _S() {
+  const cs = getCallSession();
+  if (cs?.dir) {
+    let st = _sessionStates.get(cs.dir);
+    if (!st) { st = _uninitialized(); _sessionStates.set(cs.dir, st); }
+    return st;
+  }
+  return _defaultState;
+}
+
 // ─── Snapshot cache ─────────────────────────────────────────────────────────
 // The retrieval snapshot (link graph, note index, graph metrics, BM25 index, vectors loaded from SQLite) is built
 // from the notes, held in memory and reused for every retrieve until the notes change (23/11/2026). It used to be
@@ -129,7 +145,7 @@ export async function init({ projectRoot, sessionId, embeddingProvider, llmProvi
   // Initialize the event log for this session (creates the JSONL file)
   await eventLog.init({ vaultRoot, sessionId });
 
-  _state = {
+  const _st = {
     initialized: true,
     vaultRoot,
     vaultSource: source,
@@ -140,6 +156,9 @@ export async function init({ projectRoot, sessionId, embeddingProvider, llmProvi
     retrievedThisSession: new Map(),
     promoteCache: new Map(),
   };
+  const cs = getCallSession();
+  if (cs?.dir && path.resolve(projectRoot) === path.resolve(cs.dir)) _sessionStates.set(cs.dir, _st);
+  else _defaultState = _st;
 
   return { vaultRoot, vaultSource: source, created };
 }
@@ -149,7 +168,7 @@ export async function init({ projectRoot, sessionId, embeddingProvider, llmProvi
  */
 export function getVaultRoot() {
   _ensureInit();
-  return _state.vaultRoot;
+  return _S().vaultRoot;
 }
 
 /**
@@ -165,9 +184,10 @@ export function getVaultRoot() {
  * @returns {Promise<boolean>} true if init happened, false if already initialized.
  */
 export async function ensureInit(agent) {
-  if (_state.initialized) return false;
-  const projectRoot = process.env.KOI_PROJECT_ROOT || process.cwd();
-  const sessionId = process.env.KOI_SESSION_ID || `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if (_S().initialized) return false;
+  const cs = getCallSession();
+  const projectRoot = cs?.dir || process.env.KOI_PROJECT_ROOT || process.cwd();
+  const sessionId = (cs?.dir && cs.id) || process.env.KOI_SESSION_ID || `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const llmProvider = agent?.llmProvider;
 
   // Resolve an embedding provider. Three places to look, in order:
@@ -201,7 +221,7 @@ export async function ensureInit(agent) {
 }
 
 /** True after init(). */
-export function isInitialized() { return _state.initialized; }
+export function isInitialized() { return _S().initialized; }
 
 /**
  * Write a memory note. Goes through inbox/ and is auto-promoted to notes/
@@ -248,12 +268,12 @@ export async function write(note) {
 
   // Auto-promote if config says so
   let final = { title: slug, status: 'inbox', path: inboxPath };
-  if (_state.config.promote?.auto !== false) {
+  if (_S().config.promote?.auto !== false) {
     final = await _autoPromote({ inboxPath, frontmatter: fm, body: note.body ?? '', scope });
   }
 
   // Invalidate snapshot cache so next retrieve picks up the new note
-  _state.snapshot = null;
+  _S().snapshot = null;
 
   // RL reward: any note this new note cites via [[wiki-link]] that we
   // surfaced earlier this session was clearly useful → reinforce it.
@@ -280,23 +300,23 @@ export async function write(note) {
  */
 function _rewardForwardCitations(body) {
   try {
-    if (!body || _state.retrievedThisSession.size === 0) return;
+    if (!body || _S().retrievedThisSession.size === 0) return;
     const links = body.match(/\[\[([^\]]+)\]\]/g) || [];
     if (links.length === 0) return;
     const cited = [];
     for (const raw of links) {
       const title = raw.slice(2, -2).trim();
-      if (_state.retrievedThisSession.has(title)) cited.push(title);
+      if (_S().retrievedThisSession.has(title)) cited.push(title);
     }
     if (cited.length === 0) return;
 
-    const dbPath = path.resolve(_state.vaultRoot, _state.config.engine.db_path);
+    const dbPath = path.resolve(_S().vaultRoot, _S().config.engine.db_path);
     const db = initDB(dbPath);
     try {
       initQValueTables(db);
       for (const title of cited) {
-        updateQ(db, title, 1, _state.sessionId);
-        _state.retrievedThisSession.delete(title);
+        updateQ(db, title, 1, _S().sessionId);
+        _S().retrievedThisSession.delete(title);
       }
     } finally {
       db.close();
@@ -382,11 +402,11 @@ export async function retrieve(opts = {}) {
   const scope = opts.scope || 'project';
   const scopePaths = _resolveScopePaths(scope);
 
-  const snapshot = await _snapshotFor(scope === 'project' ? _state.vaultRoot : scopePaths.root);
+  const snapshot = await _snapshotFor(scope === 'project' ? _S().vaultRoot : scopePaths.root);
   const results = await runRetrieve(snapshot, opts.query, {
     limit: opts.limit,
     filter: opts.filter,
-    sessionId: _state.sessionId,
+    sessionId: _S().sessionId,
     agent: opts.agent,
   });
 
@@ -394,8 +414,8 @@ export async function retrieve(opts = {}) {
   // notes can reward it (forward citation → RL credit). First-wins so the
   // best (earliest) rank is what gets credited.
   for (const r of results) {
-    if (!_state.retrievedThisSession.has(r.title)) {
-      _state.retrievedThisSession.set(r.title, true);
+    if (!_S().retrievedThisSession.has(r.title)) {
+      _S().retrievedThisSession.set(r.title, true);
     }
   }
 
@@ -413,19 +433,19 @@ export async function retrieve(opts = {}) {
 // ─── Internals ──────────────────────────────────────────────────────────
 
 function _ensureInit() {
-  if (!_state.initialized) {
+  if (!_S().initialized) {
     throw new Error('memory: not initialized. Call init() first.');
   }
 }
 
 function _resolveScopePaths(scope) {
   if (scope === 'project') {
-    return getVaultPaths(_state.vaultRoot);
+    return getVaultPaths(_S().vaultRoot);
   }
   if (scope.startsWith('self/')) {
     const agent = scope.slice('self/'.length);
     if (!agent) throw new Error('memory: scope "self/" requires an agent name');
-    return getAgentScopePaths(_state.vaultRoot, agent);
+    return getAgentScopePaths(_S().vaultRoot, agent);
   }
   if (scope === 'global') {
     // Global vault path resolution would go here (future); for v1 only project + self.
@@ -446,7 +466,7 @@ async function _autoPromote({ inboxPath, frontmatter, body, scope }) {
   const existingTitles = [...vault.titles];
   const vaultIndex = { titles: existingTitles, frontmatter: vault.frontmatter, graph: vault.graph };
 
-  const promotionConfig = _state.config.promote || {};
+  const promotionConfig = _S().config.promote || {};
   const promo = computePromotion({
     inboxPath,
     frontmatter,
@@ -499,7 +519,7 @@ async function _autoPromote({ inboxPath, frontmatter, body, scope }) {
  * re-read that used to run on every add_memory.
  */
 async function _ensurePromoteVaultIndex(scope, scopePaths) {
-  let cache = _state.promoteCache.get(scope);
+  let cache = _S().promoteCache.get(scope);
   if (cache) return cache;
   const titles = await listNoteTitles(scopePaths.notes);
   const noteIndex = await buildNoteIndex(scopePaths.notes, titles);
@@ -509,14 +529,14 @@ async function _ensurePromoteVaultIndex(scope, scopePaths) {
     frontmatter: noteIndex.frontmatter,
     graph: linkGraph,
   };
-  _state.promoteCache.set(scope, cache);
+  _S().promoteCache.set(scope, cache);
   return cache;
 }
 
 /** Patch a freshly promoted note into the cached vault index (O(1)), so the
  *  next save reflects it without re-reading the whole vault. */
 function _addToPromoteVaultIndex(scope, title, frontmatter, body) {
-  const cache = _state.promoteCache.get(scope);
+  const cache = _S().promoteCache.get(scope);
   if (!cache) return;
   cache.titles.add(title);
   cache.frontmatter.set(title, frontmatter);
@@ -620,7 +640,7 @@ export async function explore(opts = {}) {
   const scope = opts.scope || 'project';
   const scopePaths = _resolveScopePaths(scope);
 
-  const snapshot = await _snapshotFor(scope === 'project' ? _state.vaultRoot : scopePaths.root);
+  const snapshot = await _snapshotFor(scope === 'project' ? _S().vaultRoot : scopePaths.root);
 
   if (snapshot.titles.length === 0) {
     await eventLog.append(eventTypes.MemoryRetrieved, opts.agent || 'system', {
@@ -812,9 +832,9 @@ export async function getStatus(opts = {}) {
   // Recent writes from the event log (last N MemoryWritten events)
   const recent = [];
   try {
-    const sid = _state.sessionId;
+    const sid = _S().sessionId;
     if (sid) {
-      const events = await eventLog.load(_state.vaultRoot, sid, {
+      const events = await eventLog.load(_S().vaultRoot, sid, {
         types: [eventTypes.MemoryWritten],
         limit: recentLimit,
       });
@@ -836,8 +856,8 @@ export async function getStatus(opts = {}) {
     projects,
     fading,
     recent,
-    vaultRoot: _state.vaultRoot,
-    vaultSource: _state.vaultSource,
+    vaultRoot: _S().vaultRoot,
+    vaultSource: _S().vaultSource,
   };
 }
 
