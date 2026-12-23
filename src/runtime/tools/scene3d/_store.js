@@ -53,7 +53,8 @@ import { readDocJson, stringifyDocJson } from '../../state/project-paths.js';
 import { withDialogueSpeech, persistDialogueSpeech } from './_dialogue-speech.js';
 const ASPECTS = {
   '16:9': [960, 540], '9:16': [540, 960], '1:1': [720, 720], '4:5': [720, 900],
-  '4:3': [960, 720], '3:4': [720, 960], '21:9': [1120, 480], '2.39:1': [1148, 480],
+  '4:3': [960, 720], '3:4': [720, 960], '3:2': [960, 640], '2:3': [640, 960],
+  '21:9': [1120, 480], '2.39:1': [1148, 480],
 };
 
 export const STYLES = ['clay', 'sketch', 'lit'];
@@ -116,12 +117,51 @@ export function relayShots(scene) {
   return moved;
 }
 
+/** Every action has a stable id (a Blender layer can be tied to one). */
+export function ensureActionIds(scene) {
+  const acts = Array.isArray(scene?.actions) ? scene.actions : [];
+  const used = new Set(acts.map((a) => a?.id).filter((x) => typeof x === 'string' && x));
+  let n = 0;
+  for (const a of acts) {
+    if (!a || typeof a !== 'object' || (typeof a.id === 'string' && a.id)) continue;
+    while (used.has(`a${++n}`));
+    a.id = `a${n}`;
+    used.add(a.id);
+  }
+}
+
 export function writeScene(scene) {
+  ensureActionIds(scene);
   persistDialogueSpeech(scene); // the lines stay put when cameras move
   relayShots(scene);
   scene.updatedAt = new Date().toISOString();
   _atomicWrite(scenePath(scene.id), scene);
+  _retireReplacedScenes(scene);
   return scene;
+}
+
+/**
+ * A sequence's world (`storyboard.sceneIds`) replaces the older one-scene
+ * files of the same story: once every story shot an older file plays is in
+ * this world, that file lets go of the story (it keeps its data, marked
+ * `supersededBy`), so two files never claim the same shots.
+ */
+function _retireReplacedScenes(world) {
+  const ref = world?.storyboard;
+  if (!ref?.id || !Array.isArray(ref.sceneIds) || !ref.sceneIds.length) return;
+  const mine = new Set((world.shots || []).map((sh) => sh?.storyboardShotId).filter(Boolean));
+  if (!mine.size) return;
+  for (const meta of listScenes()) {
+    if (meta.id === world.id || meta.storyboard?.id !== ref.id || Array.isArray(meta.storyboard?.sceneIds)) continue;
+    const old = readScene(meta.id);
+    const theirs = (old?.shots || []).map((sh) => sh?.storyboardShotId).filter(Boolean);
+    if (!old || !theirs.length || !theirs.every((x) => mine.has(x))) continue;
+    old.retiredFrom = old.storyboard;
+    delete old.storyboard;
+    old.supersededBy = world.id;
+    _atomicWrite(scenePath(old.id), old);
+    channel.log('scene3d', `${old.id}: replaced by the sequence world ${world.id}`);
+  }
 }
 
 /** The project's 3D scenes. A card's preview scene (the 3D view of a
@@ -174,7 +214,11 @@ export function normalizeScene(input, existing = null) {
   s.createdAt = existing?.createdAt || s.createdAt || new Date().toISOString();
   s.fps = Math.max(12, Math.min(60, _int(s.fps, 24)));
   s.aspect = typeof s.aspect === 'string' && ASPECTS[s.aspect] ? s.aspect : (existing?.aspect || '16:9');
-  if (!_isObj(s.resolution)) {
+  // A new aspect with the old resolution (an update that only set `aspect`):
+  // the frame follows the aspect.
+  const staleRes = existing && s.aspect !== existing.aspect
+    && JSON.stringify(s.resolution) === JSON.stringify(existing.resolution);
+  if (!_isObj(s.resolution) || staleRes) {
     const [w, h] = ASPECTS[s.aspect];
     s.resolution = { width: w, height: h };
   }
@@ -615,10 +659,11 @@ export async function bakeStill(sceneId, shotId, ms, { width, height } = {}) {
 // Not part of shotHash, or every generated take would read as out of date.
 const FIGURE_LOOK = 3;
 // Bump when what the bake's .inframe.json reports changes (v2: props in frame
-// by their whole volume): the reference is then re-baked with it.
-const INFRAME_VERSION = 2;
+// by their whole volume; v3: only what is shown and not hidden behind
+// something): the reference is then re-baked with it.
+const INFRAME_VERSION = 3;
 
-export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height, maxQuality = false, flatSurfaces = false } = {}) {
+export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height, maxQuality = false, flatSurfaces = false, noCast = false } = {}) {
   const scene = readScene(sceneId);
   const sh = scene?.shots?.find((x) => x.id === shotId);
   if (!sh) throw new Error(`scene3d bake: no shot ${sceneId}/${shotId}`);
@@ -627,10 +672,10 @@ export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height,
   fs.mkdirSync(dir, { recursive: true });
   const w = width ? Math.round(width / 2) * 2 : 0;
   const h = height ? Math.round(height / 2) * 2 : 0;
-  const key = crypto.createHash('sha1').update(JSON.stringify([FIGURE_LOOK, INFRAME_VERSION, shotHash(scene, sh, st), fromMs, toMs, w, h, maxQuality, flatSurfaces])).digest('hex').slice(0, 10);
+  const key = crypto.createHash('sha1').update(JSON.stringify([FIGURE_LOOK, INFRAME_VERSION, shotHash(scene, sh, st), fromMs, toMs, w, h, maxQuality, flatSurfaces, noCast ? 'nocast' : 0])).digest('hex').slice(0, 10);
   const out = path.join(dir, `${sh.id}-${key}-bake-${Math.round(fromMs)}-${Math.round(toMs)}.mp4`);
   // Kept beside the bake: who the camera sees and where (bakeInFrame).
-  if (_exists(out) && _exists(`${out}.inframe.json`)) return out;
+  if (_exists(out) && _exists(`${out}.inframe.json`) && (!noCast || _exists(`${out}.blocking.png`))) return out;
   if (_bakes.has(out)) return _bakes.get(out);
   const run = (async () => {
     // The video reference only carries camera, placement and timing, never its
@@ -639,7 +684,7 @@ export async function bakeWindow(sceneId, shotId, fromMs, toMs, { width, height,
     // seconds, like the live stage that draws the same scene in real time.
     const samples = maxQuality ? 4 : 8;
     await _batchBake(scene, dir, { st, samples, maxQuality, flatSurfaces, w, h },
-      { shot: sh.id, out: `${out}.part.mp4`, fromMs, toMs });
+      { shot: sh.id, out: `${out}.part.mp4`, fromMs, toMs, ...(noCast ? { noCast: true } : {}) });
     if (!_exists(`${out}.part.mp4`)) throw new Error(`scene3d bake: ${sh.id} ${fromMs}-${toMs} produced no video`);
     fs.renameSync(`${out}.part.mp4`, out);
     return out;
@@ -873,6 +918,22 @@ export function stampScene3dRender(timelineId, clipId, mediaPath) {
   updateTimeline(timelineId, tl);
 }
 
+/**
+ * The story scenes a 3D scene covers. A 3D scene is the world of a whole
+ * SEQUENCE (user rule, 21/12/2026: one 3D file per sequence, every place of
+ * it laid out in the same endless world, only the camera changes): its link
+ * names them in `storyboard.sceneIds`. An older one names one `sceneId`. The
+ * story scenes its shots belong to count too.
+ * @returns {object[]} story scene objects, in story order
+ */
+export function storyScenesOf(scene, sb) {
+  if (!sb || !Array.isArray(sb.scenes)) return [];
+  const ref = scene?.storyboard || {};
+  const ids = new Set([...(Array.isArray(ref.sceneIds) ? ref.sceneIds : []), ref.sceneId].filter((x) => typeof x === 'string' && x));
+  const shotIds = new Set((scene?.shots || []).map((sh) => sh?.storyboardShotId).filter(Boolean));
+  return sb.scenes.filter((sc) => sc && (ids.has(sc.id) || (sc.shots || []).some((sh) => shotIds.has(sh?.id))));
+}
+
 /** Story shot ids in script order ([] with no story). */
 export function storyOrder(scene) {
   if (!scene.storyboard?.id) return [];
@@ -890,8 +951,8 @@ export function timingReport(scene) {
   return {
     ...(scene.cameraCheck?.length ? {
       cameraCheck: scene.cameraCheck,
-      cameraCheckNote: 'These shots now watch another stretch of the action because clips were reordered, removed or resized. The action is right and stays as it is: '
-        + 'look at each one and adapt its camera if it no longer frames what it should; confirmShots (or a new camera) clears it.',
+      cameraCheckNote: 'Clips were reordered, removed or resized: each clip kept its own stretch of the action (lines and Blender layers included), only earlier or later, so do NOT re-time actions by hand. '
+        + 'Only a hand-keyed camera may need a look where its clip was trimmed; confirmShots (or a new camera) clears it.',
     } : {}),
     ...(camerasEnd > actionEnd + 1000 ? {
       camerasOutlastAction: `The cameras run to ${camerasEnd} ms and the action ends at ${actionEnd} ms: the last shots watch a world that has stopped. Tell the user, and change the action only if they want more of it.`,
@@ -965,4 +1026,27 @@ export function summarize(scene) {
       mask: sh.preview?.mask || null,
     })),
   };
+}
+
+/**
+ * Errors of the scene's Blender layers (scene.blender) from its latest build,
+ * for the tools to hand back: { blenderLayerErrors: { id: message } } or {}.
+ */
+export function blenderLayerErrors(scene) {
+  if (!Array.isArray(scene?.blender) || !scene.blender.length) return {};
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(renderDir(scene.id), 'blender-layers.json'), 'utf8'));
+    const ids = new Set(scene.blender.map((x) => x.id));
+    const errs = Object.fromEntries(Object.entries(j?.errors || {}).filter(([k]) => ids.has(k)));
+    return Object.keys(errs).length ? { blenderLayerErrors: errs, blenderLayerNote: 'These layers FAILED and were skipped: fix their code (update_scene3d blender:[{ id, code }]).' } : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Raw RGBA frames (bottom-up, as the GPU reads them) → one PNG, side by side. */
+export async function lookToPng(raw, png, w, h, n) {
+  const ffmpeg = await _ffmpegBin();
+  await _run(ffmpeg, ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-i', raw,
+    '-vf', `vflip,tile=${Math.max(1, n)}x1`, '-frames:v', '1', png]);
 }

@@ -93,6 +93,8 @@ export default {
       host = scenes.find((s3) => s3.storyboard?.sceneId === inScene.id
           && (s3.shots || []).some((x) => ids.has(x?.storyboardShotId) && x.inMontage !== false))
         || scenes.find((s3) => (s3.shots || []).some((x) => ids.has(x?.storyboardShotId) && x.inMontage !== false))
+        // The sequence's world names this scene (it has no 3D shot yet).
+        || scenes.find((s3) => Array.isArray(s3.storyboard?.sceneIds) && s3.storyboard.sceneIds.includes(inScene.id))
         || null;
     } else try {
       const tl0 = getTimeline(findStoryTimeline(sbId));

@@ -156,6 +156,35 @@ function _writeLaid(id, keys) {
   try { _writeJson(_laidPath(id), { at: Date.now(), keys }); } catch { /* best-effort */ }
 }
 
+/**
+ * Every generated take a montage clip has shown, by file name → the shot(s)
+ * it was made for. A take put back on the montage by hand (dragged from the
+ * drawer, an old version) is then known for what it is: it takes its shot's
+ * place instead of reading as "that shot was deleted" (user, 22/12/2026).
+ */
+const _takesPath = (id) => path.join(docDir('timelines'), `.${id}.takes.json`);
+function _rememberTakes(id, clips) {
+  try {
+    const map = _readJson(_takesPath(id)) || {};
+    let changed = false;
+    for (const c of clips) {
+      if (!_managed(c) || clipShotIds(c).length !== 1) continue;
+      const link = {};
+      for (const k of ['sceneId', 'shotId', 'storyboardShotId', 'storyboardSceneId', 'number']) if (c.scene3d[k] !== undefined) link[k] = c.scene3d[k];
+      const files = [c.path, c.aiState?.lastRenderedPath, ...((c.aiState?.versions || []).map((v) => v?.path))];
+      for (const f of files) {
+        if (typeof f !== 'string' || !f || isLivePath(f) || _isPreviz(f, c.scene3d.sceneId)) continue;
+        const key = path.basename(f);
+        const list = Array.isArray(map[key]) ? map[key] : [];
+        if (list.some((x) => x.sceneId === link.sceneId && x.shotId === link.shotId)) continue;
+        map[key] = [...list, link];
+        changed = true;
+      }
+    }
+    if (changed) _writeJson(_takesPath(id), map);
+  } catch (e) { channel.log('scene3d', `montage takes ${id}: ${e.message}`); }
+}
+
 const _managed = (c) => c?.track === 'V1' && c.scene3d?.sceneId && c.scene3d?.shotId;
 /** Every 3D shot a montage clip plays: a continuous take covers several. */
 export const clipShotIds = (c) => (Array.isArray(c?.scene3d?.shots) && c.scene3d.shots.length
@@ -290,7 +319,8 @@ function _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { creat
     const last = placed.filter((c) => c.locked !== true).at(-1);
     const lastShots = last?.scene3d?.shots;
     const lastEnd = lastShots ? lastShots[lastShots.length - 1] : null;
-    if (sbShot.noCutBefore === true && last && last.scene3d.sceneId === scene.id && isLivePath(last.path)
+    if (sbShot.noCutBefore === true && !(prev && prev !== last && Number(prev.scene3d?.gapBeforeMs) > 0)
+        && last && last.scene3d.sceneId === scene.id && isLivePath(last.path)
         && (!prev || prev === last || _isPreviz(prev.path, scene.id))
         && lastEnd && lastEnd.startMs + lastEnd.durationMs === shot.startMs) {
       if (freeStart(last.startMs, last.durationMs + shot.durationMs) === last.startMs) {
@@ -310,6 +340,9 @@ function _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { creat
     // the user says in the chat ("cambia el plano 6").
     const link = { sceneId: scene.id, shotId: shot.id, storyboardShotId: sbShot.id, storyboardSceneId: sbScene.id,
       poster: shot.preview?.poster || null, ...(Number.isFinite(sbShot.number) ? { number: sbShot.number } : {}) };
+    // The gap the user left before this clip stays.
+    const gap = Number(prev?.scene3d?.gapBeforeMs) > 0 ? Math.round(prev.scene3d.gapBeforeMs) : 0;
+    at += gap;
     let c;
     if (prev && !_isPreviz(prev.path, scene.id)) {
       // A real generated video sits here: keep its media, follow the order.
@@ -330,6 +363,7 @@ function _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { creat
         scene3d: { ...link, shots: [{ id: shot.id, storyboardShotId: sbShot.id, startMs: shot.startMs, durationMs: shot.durationMs }] },
       };
     }
+    if (gap) c.scene3d.gapBeforeMs = gap; else delete c.scene3d.gapBeforeMs;
     c.startMs = freeStart(at, c.durationMs);
     placed.push(c);
     at = c.startMs + c.durationMs;
@@ -337,7 +371,13 @@ function _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { creat
   placed.sort((a, b) => a.startMs - b.startMs);
   // One shot per clip needs no list (the clip's own window says it all).
   for (const c of placed) if (c.locked !== true && c.scene3d.shots?.length === 1) { const { shots: _, ...rest } = c.scene3d; c.scene3d = rest; }
-  _writeLaid(id, placed.flatMap(_keys));
+  // The montage's stamp moves only when the montage itself changes: a GUI
+  // save based on the version before is then known to be stale.
+  _rememberTakes(id, placed);
+  const keys = placed.flatMap(_keys);
+  const laidBefore = _readLaid(id);
+  const stamp = () => _writeLaid(id, keys);
+  if (JSON.stringify(laidBefore.keys) !== JSON.stringify(keys)) stamp();
   // A clip that moved takes its linked clips with it (the take's own sound
   // on an audio track), or they would play out of sync.
   for (const c of placed) {
@@ -350,6 +390,7 @@ function _ensureSequenceTimeline(storyboardId, sb, seq, all, seqs, snap, { creat
   const before = (tl.clips || []).filter((c) => !_managed(c)).length;
   const strip = (cs) => JSON.stringify(cs.map((c) => [c.id, c.path, c.startMs, c.durationMs, c.sourceInMs, c.sourceTotalMs, c.scene3d]));
   if (others.length === before && strip([...own].sort((a, b) => a.startMs - b.startMs)) === strip(placed)) return { timelineId: id, changed: false };
+  stamp();
   updateTimeline(id, { ...tl, clips: [...others, ...placed] });
   return { timelineId: id, changed: true };
 }
@@ -585,6 +626,23 @@ export function applyStoryTimelineEdits(tl) {
   const fp = storyboardPath(tl.storyboardId);
   const sb = _readJson(fp);
   if (!sb) return done;
+  // A take put back by hand (no link: dragged from the drawer, an old
+  // version) whose shot is not on the montage takes that shot's place.
+  const adopted = [];
+  {
+    const takes = _readJson(_takesPath(tl.id)) || {};
+    const present = new Set((tl.clips || []).filter(_managed).flatMap(_keys));
+    for (const c of tl.clips || []) {
+      if (_managed(c) || c.track !== 'V1' || typeof c.path !== 'string') continue;
+      const link = (takes[path.basename(c.path)] || []).find((x) => !present.has(`${x.sceneId}/${x.shotId}`));
+      if (!link) continue;
+      c.scene3d = { ...link };
+      c.aiState = { ...(c.aiState || {}), placeholderPath: livePath(link.sceneId, link.shotId), lastRenderedPath: c.path };
+      present.add(`${link.sceneId}/${link.shotId}`);
+      adopted.push(c.id);
+    }
+  }
+  _rememberTakes(tl.id, tl.clips || []);
   const clips = (tl.clips || []).filter(_managed).sort((a, b) => a.startMs - b.startMs);
   if (!clips.length) return done;
   // A clip the montage had laid and this save no longer carries was deleted
@@ -598,8 +656,54 @@ export function applyStoryTimelineEdits(tl) {
   const base = Number(tl.baseMtimeMs);
   const staleBase = Number.isFinite(base) && base > 0 && base < laid.at - 1000;
   const now = new Set(clips.flatMap(_keys));
+  // 🔴 A save from clips older than the montage's last re-lay (the 3D
+  // changed a shot's length or order meanwhile, e.g. the agent lengthened a
+  // clip) carries OLD windows: applying them would undo that change and
+  // shift the action a second time. Not an edit: the montage is re-laid
+  // from the 3D instead.
+  if (staleBase) {
+    try { ensureStoryTimeline(tl.storyboardId); } catch (e) { channel.log('scene3d', `montage re-lay ${tl.id}: ${e.message}`); }
+    return done;
+  }
+  // A gap the user left before a clip is part of the montage: kept on the
+  // clip, so the next re-lay lays it again (user, 22/12/2026).
+  {
+    const byTrack = new Map();
+    const gaps = new Map();
+    let changed = false;
+    for (const c of clips) {
+      const t = c.track || 'V1';
+      const end = byTrack.get(t) ?? 0;
+      const gap = Math.max(0, Math.round(c.startMs - end));
+      if ((Number(c.scene3d.gapBeforeMs) || 0) !== gap) changed = true;
+      if (gap > 0) c.scene3d.gapBeforeMs = gap; else delete c.scene3d.gapBeforeMs;
+      gaps.set(c.id, gap);
+      byTrack.set(t, Math.max(end, c.startMs + c.durationMs));
+    }
+    // The GUI's file lacks the new marks: write them in (same clips, same
+    // places), so the next re-lay reads them.
+    if (changed || adopted.length) {
+      try {
+        const cur = getTimeline(tl.id);
+        if (cur) {
+          for (const c of cur.clips || []) {
+            if (adopted.includes(c.id)) {
+              const b = clips.find((x) => x.id === c.id);
+              c.scene3d = { ...b.scene3d };
+              c.aiState = { ...(c.aiState || {}), placeholderPath: b.aiState.placeholderPath, lastRenderedPath: c.path };
+            }
+            if (!_managed(c) || !gaps.has(c.id)) continue;
+            const g = gaps.get(c.id);
+            if (g > 0) c.scene3d = { ...c.scene3d, gapBeforeMs: g };
+            else if (c.scene3d?.gapBeforeMs !== undefined) { const { gapBeforeMs: _, ...rest } = c.scene3d; c.scene3d = rest; }
+          }
+          updateTimeline(tl.id, cur);
+        }
+      } catch (e) { channel.log('scene3d', `montage gaps ${tl.id}: ${e.message}`); }
+    }
+  }
   const missing = laid.keys.filter((k) => !now.has(k));
-  const removed = Date.now() - laid.at < 5000 || staleBase ? [] : missing;
+  const removed = Date.now() - laid.at < 5000 ? [] : missing;
   const scenes = new Map();
   const sceneOf = (sid) => {
     if (!scenes.has(sid)) {
@@ -713,8 +817,16 @@ export function applyStoryTimelineEdits(tl) {
     renderScene(e.s, { shotIds: [...e.touched] })
       .catch((err) => channel.log('scene3d', `re-render after montage edit ${sid}: ${err.message}`));
   }
-  if (staleBase && missing.length) {
-    try { ensureStoryTimeline(tl.storyboardId); } catch (e) { channel.log('scene3d', `montage re-lay ${tl.id}: ${e.message}`); }
-  }
   return done;
+}
+
+/**
+ * Right after the 3D is saved: the story's montage takes the new shot
+ * windows AT ONCE (not after the render), so the timeline never holds old
+ * windows a GUI save could write back over the change.
+ */
+export function syncStoryMontage(scene) {
+  const sbId = scene?.storyboard?.id;
+  if (!sbId) return;
+  try { ensureStoryTimeline(sbId, { create: false }); } catch (e) { channel.log('scene3d', `montage sync ${sbId}: ${e.message}`); }
 }

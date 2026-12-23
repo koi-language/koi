@@ -24,6 +24,7 @@ export default {
     type: 'object',
     properties: {
       id: { type: 'string', description: 'Scene id (omit to list)' },
+      shotId: { type: 'string', description: 'With id: return ONLY what a quick change to this shot needs (its camera, the actions running in its stretch with their index for removeActions, the characters and props in them, its preview sheet), not the whole world. Use it for any small edit of one shot.' },
       storyboardId: { type: 'string', description: 'List only scenes linked to this storyboard' },
       markPending: { type: 'boolean', description: 'Internal (visor): false = status check only, do not mark shots as being built.' },
       storyTimeline: { type: 'boolean', description: 'With storyboardId: also create / re-lay the storyboard\'s montage timeline (every 3D shot in script order) and return its id.' },
@@ -56,6 +57,25 @@ export default {
     }
     const scene = readScene(id);
     if (!scene) return { success: false, error: `get_scene3d: no scene "${params.id}".` };
+    if (params?.shotId) {
+      const sh = (scene.shots || []).find((x) => x.id === params.shotId || x.storyboardShotId === params.shotId);
+      if (!sh) return { success: false, error: `get_scene3d: no shot "${params.shotId}" in ${id} (shots: ${(scene.shots || []).map((x) => x.id).join(', ')})` };
+      const a0 = sh.startMs || 0, a1 = a0 + (sh.durationMs || 0);
+      // An action without endMs lasts until the next one of the same kind.
+      const actions = (scene.actions || []).map((a, index) => ({ index, ...a }))
+        .filter((a) => typeof a.startMs === 'number' && a.startMs < a1 && (a.endMs ?? Infinity) > a0);
+      const who = new Set(actions.flatMap((a) => [a.character, typeof a.to === 'string' ? a.to : null]).filter(Boolean));
+      const what = new Set(actions.flatMap((a) => [a.prop, typeof a.on === 'string' ? a.on : null, a.aboard]).filter(Boolean));
+      for (const k of [sh.camera?.target, sh.camera?.focusOn]) if (typeof k === 'string') { who.add(k); what.add(k); }
+      return {
+        success: true,
+        shot: sh,
+        actions,
+        characters: (scene.characters || []).filter((c) => who.has(c.id)),
+        props: (scene.set?.props || []).filter((p) => what.has(p.id)),
+        note: 'Only this shot. Patch it with update_scene3d: shots:[{ id, set:{ camera… } }], removeActions:[index] + addActions, props:[{ id, … }] (merged by id).',
+      };
+    }
     return { success: true, scene: withoutSimFrames(scene), summary: summarize(scene), ...timingReport(scene) };
   },
 };

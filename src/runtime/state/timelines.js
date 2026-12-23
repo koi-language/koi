@@ -519,7 +519,9 @@ function _normalise(state) {
   const firstVid = clips.find((c) =>
     _isVideoTrack(c.track)
     && typeof c.path === 'string'
-    && !/^(title:|timeline:|ai-|placeholder)/.test(c.path)
+    // A live 3D clip films in the canvas's shape: it follows the canvas,
+    // never sets it.
+    && !/^(title:|timeline:|ai-|placeholder|scene3d:)/.test(c.path)
     && Number.isFinite(c.sourceWidthPx) && c.sourceWidthPx > 0
     && Number.isFinite(c.sourceHeightPx) && c.sourceHeightPx > 0);
   if (firstVid) {
@@ -1265,6 +1267,14 @@ export function assignGeneratedMedia(id, clipId, { mediaPath, chatId, sourceInMs
       if (c.scene3d && Number.isFinite(c.sourceTotalMs) && c.sourceTotalMs > 0) {
         c.aiState.placeholderSourceTotalMs = c.sourceTotalMs;
       }
+    }
+    // The take being replaced stays among the clip's earlier versions: the
+    // GUI's "Previous versions" brings any of them back.
+    const cur = c.aiState.lastRenderedPath;
+    if (typeof cur === 'string' && cur && cur !== mediaPath && cur !== c.aiState.placeholderPath) {
+      const vs = Array.isArray(c.aiState.versions) ? c.aiState.versions.filter((v) => v?.path !== cur) : [];
+      vs.unshift({ path: cur, sourceInMs: c.aiState.lastRenderedSourceInMs || 0, at: Date.now() });
+      c.aiState.versions = vs.slice(0, 30);
     }
     c.aiState.lastRenderedPath = mediaPath;
     if (typeof chatId === 'string' && chatId) {

@@ -5,10 +5,11 @@
  * the videos that feed generation (`video` cut, `depth`, `mask` passes).
  */
 
-import { readScene, writeScene, renderScene, summarize, buildReview, cleanId, STYLES, PASSES } from './_store.js';
+import { readScene, writeScene, renderScene, summarize, buildReview, cleanId, STYLES, PASSES, blenderLayerErrors } from './_store.js';
 import { channel } from '../../io/channel.js';
 import { refreshPrevizFlags } from './_previz-sync.js';
 import { withPhotoCheck } from './_photo-check.js';
+import liveTool, { hasLiveSession, liveLook } from './scene3d-live.js';
 
 export default {
   type: 'render_scene3d',
@@ -48,6 +49,28 @@ export default {
       scene.style = params.style;
       writeScene(scene);
     }
+    // Looking at a few shots while the scene is open on the stage: frames
+    // from THAT Blender (no second Blender building the world); the review
+    // sheets follow in the background for the cards.
+    const few = Array.isArray(params.shots) && params.shots.length && params.shots.length <= 4;
+    if (few && !params.video && !(params.passes || []).length && !params.force && hasLiveSession(scene.id)) {
+      try {
+        await liveTool.execute({ op: 'start', id: scene.id });
+        const looks = [];
+        for (const sid of params.shots) {
+          const sh = (scene.shots || []).find((x) => x.id === sid);
+          if (!sh) continue;
+          const s0 = sh.startMs || 0, d = sh.durationMs || 3000;
+          looks.push({ shot: sid, image: await liveLook(scene.id, sid, [s0 + 100, s0 + d / 2, s0 + d - 100]) });
+        }
+        renderScene(scene, { shotIds: params.shots }).catch(() => {});
+        return {
+          success: true, scene: summarize(scene), looks, artifacts: looks.map((l) => l.image), _reviewImages: looks.map((l) => l.image),
+          lookNote: 'Frames of these shots from the open Blender (start, middle, end). Look at them.',
+          ...blenderLayerErrors(scene),
+        };
+      } catch { /* fall back to a render */ }
+    }
     try {
       const r = await renderScene(scene, {
         shotIds: Array.isArray(params.shots) && params.shots.length ? params.shots : null,
@@ -57,12 +80,15 @@ export default {
         onProgress: (_p, label) => label && channel.log('scene3d', label),
       });
       if (scene.storyboard?.id) refreshPrevizFlags(scene.storyboard.id);
-      return withPhotoCheck(scene, {
+      // The photo check builds the set once per reference photo: only on a
+      // whole-scene render, never when looking at a few shots.
+      return withPhotoCheck(Array.isArray(params.shots) && params.shots.length ? null : scene, {
         success: r.failed.length === 0,
         scene: summarize(scene),
         rendered: r.rendered,
         reused: r.reused,
         ...buildReview(scene, Array.isArray(params.shots) && params.shots.length ? params.shots : null),
+        ...blenderLayerErrors(scene),
         ...(r.failed.length ? { failed: r.failed } : {}),
       });
     } catch (e) {

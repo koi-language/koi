@@ -17,7 +17,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
-import { listScenes, readScene, storyboardPath, cleanId } from './_store.js';
+import { listScenes, readScene, storyboardPath, cleanId, storyScenesOf } from './_store.js';
 import { locationViews, readLocation } from '../../state/location-registry.js';
 import { readObject, objectImages } from '../../state/object-registry.js';
 
@@ -73,13 +73,30 @@ export function sceneSpatialRefs(sb, sc) {
   };
   for (const r of sc?.references || []) add(r);
   for (const sh of sc?.shots || []) for (const r of sh?.references || []) add(r);
+  for (const p of sceneLocationImages(sb, sc)) add(p);
+  return out;
+}
+
+/**
+ * The PLACE as it is in the film: only the views / photos of the saved
+ * location card(s) the storyboard scene is set in. What a video take gets
+ * for its set: never the scene's or other shots' `references` (pictures
+ * used to recreate a photo or lay out the set, not part of the place).
+ */
+export function sceneLocationImages(sb, sc, only = null) {
+  const out = [];
+  const add = (p) => {
+    if (typeof p === 'string' && path.isAbsolute(p) && _IMG.test(p) && fs.existsSync(p) && !out.includes(p)) out.push(p);
+  };
   const locIds = [...(Array.isArray(sc?.locationIds) ? sc.locationIds : []), sc?.locationId];
   // A scene naming a roster set by name (no id) still gets its location card.
   for (const l of sb?.locations || []) {
     if (l?.locationId && typeof sc?.location === 'string' && l.name
         && sc.location.toLowerCase().includes(String(l.name).toLowerCase())) locIds.push(l.locationId);
   }
-  for (const id of locIds) for (const p of _locationImages(id)) add(p);
+  // Only the places asked for (the one a take is filmed in), when known.
+  const ids = only?.size && locIds.some((id) => only.has(id)) ? locIds.filter((id) => only.has(id)) : locIds;
+  for (const id of ids) for (const p of _locationImages(id)) add(p);
   return out;
 }
 
@@ -174,12 +191,14 @@ export function previzStatus(storyboardId) {
     if (meta.storyboard?.id !== id) continue;
     const s = readScene(meta.id);
     if (!s) continue;
-    status.scenes.push({ scene3dId: s.id, storyboardSceneId: s.storyboard?.sceneId || null });
-    // New reference images of the place since the set was laid out → the
-    // whole set must be rebuilt from them (every shot of it is stale).
-    const sbScene = (sb.scenes || []).find((x) => x?.id === s.storyboard?.sceneId);
+    const covered = storyScenesOf(s, sb);
+    status.scenes.push({ scene3dId: s.id, storyboardSceneId: s.storyboard?.sceneId || covered[0]?.id || null,
+      storyboardSceneIds: covered.map((x) => x.id) });
+    // New reference images of the places since the set was laid out → the
+    // world must be rebuilt from them (every shot of it is stale).
+    const sbScene = covered[0];
     if (sbScene) {
-      const refs = sceneSpatialRefs(sb, sbScene);
+      const refs = [...new Set(covered.flatMap((x) => sceneSpatialRefs(sb, x)))];
       const used = new Set(Array.isArray(s.set?.layoutFrom) ? s.set.layoutFrom : []);
       const fresh = refs.filter((r) => !used.has(r));
       if (fresh.length) {

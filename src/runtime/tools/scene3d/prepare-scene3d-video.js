@@ -25,7 +25,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { readScene, bakeWindow, bakeInFrame, isLivePath, storyboardPath, renderDir } from './_store.js';
-import { sceneSpatialRefs } from './_previz-sync.js';
+import { sceneLocationImages } from './_previz-sync.js';
 import { getTimeline } from '../../state/timelines.js';
 import { readCharacter } from '../../state/character-registry.js';
 import { readObject, objectVideoImages, objectVideoDetails } from '../../state/object-registry.js';
@@ -388,7 +388,41 @@ async function _takeVoice(tl, sceneId, startMs, takeMs) {
   return { path: out, clips: parts.length };
 }
 
+/** How much of a finished neighbouring clip goes with the take. */
+const NEIGHBOUR_MS = 4000;
+
+/**
+ * The stretch of a finished (real video) clip that touches the take: its
+ * last seconds before it, or its first seconds after it, exactly as the
+ * timeline shows them (trim included), picture and sound. Regenerating one
+ * clip between finished ones, the model sees what comes before and after it
+ * (user, 22/12/2026).
+ */
+async function _neighbourCut(sceneId, clip, side) {
+  const lenMs = Math.min(NEIGHBOUR_MS, clip.durationMs);
+  if (lenMs < 500 || !clip.path || !fs.existsSync(clip.path)) return null;
+  const inMs = (clip.sourceInMs || 0) + (side === 'before' ? clip.durationMs - lenMs : 0);
+  const key = crypto.createHash('sha1').update(JSON.stringify([clip.path, inMs, lenMs, fs.statSync(clip.path).mtimeMs])).digest('hex').slice(0, 10);
+  const out = path.join(renderDir(sceneId), `${side}-${key}.mp4`);
+  if (!fs.existsSync(out)) {
+    await _run(await _ffmpeg(), [
+      '-y', '-ss', (inMs / 1000).toFixed(3), '-t', (lenMs / 1000).toFixed(3), '-i', clip.path,
+      '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16',
+      '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', `${out}.part.mp4`,
+    ]);
+    fs.renameSync(`${out}.part.mp4`, out);
+  }
+  return { clipId: clip.id, path: out, durationSec: lenMs / 1000 };
+}
+
 /** Consecutive clips of one 3D set, end to end on one track, ≤ MAX_TAKE_MS. */
+/** The place a 3D shot is filmed in, as its last render saw it. */
+const _placeOf = (shot) => shot?.preview?.inFrame?.locationId || shot?.preview?.inFrame?.place || null;
+const _samePlace = (a, b) => {
+  const pa = _placeOf(a), pb = _placeOf(b);
+  return !pa || !pb || pa === pb;
+};
+
 function _groups(items, oneTake) {
   const out = [];
   for (const it of items) {
@@ -398,6 +432,13 @@ function _groups(items, oneTake) {
     const joins = oneTake && last
       && last.clip.track === it.clip.track
       && last.scene.id === it.scene.id
+      // 🔴 A take never spans two scenes of the story (user, 22/12/2026):
+      // the scene's end is where a take naturally ends.
+      && (last.sbScene?.id ?? null) === (it.sbScene?.id ?? null)
+      // Nor two places: a change of place IS a change of scene, even where
+      // the story still lists both under one (the 3D says where each shot
+      // is filmed: its review render's in-frame report).
+      && _samePlace(last.shot, it.shot)
       && Math.abs(last.clip.startMs + last.clip.durationMs - it.clip.startMs) <= 50
       && Math.ceil((total + it.clip.durationMs) / 1000) * 1000 <= MAX_TAKE_MS;
     if (joins) g.push(it); else out.push([it]);
@@ -411,7 +452,7 @@ export default {
   description:
     'FIRST STEP to turn 3D previz timeline clips into REAL video ("pásalo a vídeo", "genera el vídeo de este/estos clips"). ' +
     'Call it ONLY when the user asks for video in their latest request, never as the next step after changing the 3D. ' +
-    'Consecutive clips of the same 3D set are joined into ONE take (better continuity than separate clips): per take it ' +
+    'Consecutive clips of the same story SCENE are joined into ONE take (better continuity than separate clips); a take never spans two scenes, the scene\'s end is where it ends: per take it ' +
     'bakes the clips\' exact 3D windows end to end into one mp4 (the reference for camera + where the characters stand, travel and face + the ' +
     'cuts; NOT for their body motion, which is a crude placeholder the model must never copy), and collects the pictures of what is in it (character sheets/photos, the place\'s plates, storyboard refs) plus ' +
     'each shot\'s script and where it falls in the take. `clipIds` omitted → every 3D clip of the timeline still showing its ' +
@@ -425,7 +466,8 @@ export default {
     properties: {
       timelineId: { type: 'string', description: 'Timeline id (default: the active one)' },
       clipIds: { type: 'array', items: { type: 'string' }, description: '3D clips to turn into video (default: all still in 3D)' },
-      oneTake: { type: 'boolean', description: 'Join consecutive clips of one set into one take (default true). false only when the user asks for separate takes.' },
+      oneTake: { type: 'boolean', description: 'Join consecutive clips of one story scene into one take, never across scenes (default true). false only when the user asks for separate takes.' },
+      cameraOnly: { type: 'boolean', description: 'The reference video shows the set and the camera move only, NO figures (default true): the video models copied the toy figures\' motion whatever the prompt said. Where everyone is at the start of each shot comes as a `blockingImages` still. false only when the user asks for the figures in the reference.' },
       syncVoice: { type: 'boolean', description: 'Lip-sync the characters to the voice already on the timeline: per take, the audio clips under it are cut to the take and returned as `voiceTrack` (pass its path as `referenceAudio`). Only when the user asked for it.' },
     },
   },
@@ -505,7 +547,7 @@ export default {
           const len = i === g.length - 1
             ? Math.max(x.clip.durationMs, Math.min(x.clip.durationMs + takeMs - total, scene.durationMs - x.from))
             : x.clip.durationMs;
-          return bakeWindow(scene.id, x.shot.id, x.from, x.from + len, { ...referenceSize(scene), maxQuality: true });
+          return bakeWindow(scene.id, x.shot.id, x.from, x.from + len, { ...referenceSize(scene), maxQuality: true, noCast: params.cameraOnly !== false });
         }));
       } catch (e) {
         for (const x of g) failed.push({ clipId: x.clip.id, error: `3D bake failed: ${e.message}` });
@@ -527,7 +569,13 @@ export default {
         }
       }
       for (const ch of characters) ch.images.forEach(addImg);
-      const place = g[0].sbScene ? sceneSpatialRefs(g[0].sb, g[0].sbScene).slice(0, 4) : [];
+      // The place: its location card's views only (never pictures used to
+      // recreate a photo or other shots' references: user, 22/12/2026).
+      // A story scene set in several places (the kitchen, a photo on the
+      // dock): only the card of the place THIS take is filmed in (the bake
+      // says which).
+      const filmedIn = new Set(parts.map((b) => bakeInFrame(b)?.locationId).filter(Boolean));
+      const place = g[0].sbScene ? sceneLocationImages(g[0].sb, g[0].sbScene, filmedIn).slice(0, 4) : [];
       place.forEach(addImg);
       const objects = _objectRefs(scene, parts, g[0].sb);
       for (const o of objects) o.images.forEach(addImg);
@@ -560,6 +608,29 @@ export default {
         .filter((x) => x.track === first.track && x.startMs + x.durationMs <= first.startMs + 1)
         .sort((a, b) => b.startMs - a.startMs)[0];
       const clipIds = [...new Set(g.map((x) => x.clip.id))];
+      // The finished video right before and right after the take, in the
+      // same story scene: the model continues out of one and into the other.
+      const last = g[g.length - 1].clip;
+      const sceneOf = (c) => c?.scene3d?.storyboardSceneId || null;
+      const sbSceneId = g[0].sbScene?.id || null;
+      const touching = (c, at) => c && c.track === first.track && !isLivePath(c.path)
+        && Math.abs(at) <= 40 && (!sbSceneId || !sceneOf(c) || sceneOf(c) === sbSceneId);
+      const next = (tl.clips || [])
+        .filter((x) => x.track === first.track && x.startMs >= last.startMs + last.durationMs - 40)
+        .sort((a, b) => a.startMs - b.startMs)[0];
+      const neighbours = {};
+      try {
+        if (touching(prev, (prev?.startMs ?? 0) + (prev?.durationMs ?? 0) - first.startMs)) {
+          const b = await _neighbourCut(scene.id, prev, 'before');
+          if (b) neighbours.before = b;
+        }
+        if (touching(next, (next?.startMs ?? 0) - (last.startMs + last.durationMs))) {
+          const a = await _neighbourCut(scene.id, next, 'after');
+          if (a) neighbours.after = a;
+        }
+      } catch (e) {
+        channel.log('scene3d', `prepare_scene3d_video: cutting the neighbouring clips failed: ${e.message}`);
+      }
       let voiceTrack = null;
       if (params.syncVoice === true) {
         try {
@@ -586,6 +657,13 @@ export default {
         referenceImages: images,
         style: g[0].sb?.style || g[0].sb?.look || undefined,
         ...(prev && !isLivePath(prev.path) ? { previousClip: { clipId: prev.id, path: prev.path } } : {}),
+        ...(neighbours.before || neighbours.after ? { neighbours } : {}),
+        ...(params.cameraOnly !== false ? {
+          cameraOnly: true,
+          // Per shot of the take, in order: its opening blocking, with the
+          // toy figures (the reference video has none).
+          blockingImages: parts.map((b) => `${b}.blocking.png`).filter((f) => fs.existsSync(f)),
+        } : {}),
         ...(voiceTrack ? {
           voiceTrack: voiceTrack.path,
           voiceTrackRule: 'Lip-sync to this recording: it replaces the script dialogue. Never put the script lines in the prompt; the dialogue fields only say who speaks in each shot.',
@@ -610,9 +688,29 @@ export default {
         'line of the script (no quoted words, no paraphrase) in the prompt, even when the script has dialogue, because the recording may say ' +
         'something else and the model would speak the text instead. Use the script\'s `dialogue` ONLY to know which character speaks in which ' +
         'shot, and write: "<character> speaks the reference audio, lips in perfect sync with it, at its exact timing; nobody says anything ' +
-        'else". The words, voice, timing and emotion all come from the recording. Then `referenceVideos: [referenceVideo]` (a 3D previz in the set\'s own colours: keep its camera moves, composition, ' +
-        'where every character stands, travels and faces, the timing, and its CUTS exactly, re-render it photographically; ' +
-        'its figures\' BODY MOTION is a crude placeholder, never copied), ALL its ' +
+        'else". The words, voice, timing and emotion all come from the recording. A take with `neighbours` (finished video right before ' +
+        'and/or right after it in the same scene: the user is regenerating clips between finished ones): pass them as MORE ' +
+        '`referenceVideos` after the 3D one ([referenceVideo, neighbours.before.path, neighbours.after.path], only those present) and ' +
+        'say in the prompt, once, where this take goes ("This take goes right AFTER @video2 and right BEFORE @video3", only the ones ' +
+        'present) and what each is, by its position: the BEFORE one "is the footage that plays RIGHT ' +
+        'BEFORE this take: this take starts the instant it ends, continuing its light, look, wardrobe, positions, motion and sound; ' +
+        'never show or repeat it", the AFTER one "is the footage that plays RIGHT AFTER this take: end so it cuts straight into it, ' +
+        'same light, look, wardrobe and positions; never show it". The 3D reference (@video1) still rules camera, blocking and cuts. ' +
+        'A take with `cameraOnly` (the default): its `referenceVideo` shows the EMPTY set and the camera move only, with NO people in ' +
+        'it, and `blockingImages` (one per shot, in order) show with grey toy figures roughly where each person is when that shot ' +
+        'starts. Attach every blocking image as MORE `referenceImages` (after the cast and place pictures) and say in the prompt: ' +
+        '"@video1 gives ONLY the camera move and the space: it has no people; the people are added by you, acting freely and ' +
+        'realistically. @refN shows, with crude toy figures, roughly where each person stands at the start of shot K (symbolic: ' +
+        'never render the figures, never copy their pose)". Never say the reference video shows the action. ' +
+        'Then `referenceVideos` = [referenceVideo] plus those neighbours (a 3D previz in the set\'s own colours: keep its camera moves, composition, ' +
+        'its CUTS exactly; who stands where and faces where only roughly (symbolic), re-render it photographically; ' +
+        'its figures\' BODY MOTION is a crude placeholder, never copied; THE 3D IS SYMBOLIC: it fixes camera, framing, who is where, ' +
+        'cuts and timing, and WHAT happens, never HOW a body or object does it. Tell each action and its end state the way a director ' +
+        'tells an actor and leave the performance and physics to the model: never heights, distances, pivot points, step counts, ' +
+        'limb-by-limb choreography or physics explanations in the prompt; `physics` is only a check that the action fits its time. The ' +
+        'prompt ALWAYS says, near its opening: "The reference\'s animation is SYMBOLIC, a toy mock-up of what happens: perform every ' +
+        'action as REALISTICALLY as possible, the way real people and real objects move, with real weight, effort, balance and timing; ' +
+        'follow the reference only for the camera, who is where and what happens, never for how it moves."), ALL its ' +
         '`referenceImages` (who and where — never drop them), `duration: durationSec`, `aspectRatio`, and ONE prompt ' +
         'written SHOT BY SHOT: one block per entry of `shots` ("Shot 1 (0–3.2 s): …"), and between two blocks the words ' +
         '"HARD CUT" (but before a block whose entry has `continuesWithoutCut`, write "NO CUT: the same take keeps rolling" ' +
@@ -624,14 +722,17 @@ export default {
         'sound continuous across the cuts. SOUND: no music in the take, even in the background or from a source in the ' +
         'scene (no score, song, humming or instrument sound); a band, radio or TV shown makes NO sound of its own; only ' +
         'sound effects, ambience and voices. Say so explicitly at the end of the prompt, unless the user asked for music ' +
-        'in the clip. PICTURE QUALITY: the 3D reference only carries motion and framing, never its ' +
+        'in the clip. PICTURE QUALITY: the 3D reference only carries the camera and framing, never its ' +
         'look. Ask for the sharpest image the model can give: crisp focus on the subject, fine detail in skin, hair and ' +
         'fabric, clean high-resolution picture. Never ask for softness or degradation (no soft focus, soft contrast, haze, ' +
         'heavy film grain, low-res, VHS) unless the user asked for that look. Same framing as the reference: nothing tighter, ' +
-        'nothing wider, the headroom it has. THE REFERENCE IS THE MASTER FOR CAMERA AND PLACEMENT ONLY: open the prompt ' +
-        'by saying the attached video\'s camera, framing, what is in and out of frame, positions, paths, sides and timing override ' +
-        'anything in the text, and right after that the figures are crude placeholders: take only where each one ' +
-        'is, moves to and faces, and their body pose (standing, seated, riding, lying, kneeling...). Say that each figure\'s two dark eyes, ' +
+        'nothing wider, the headroom it has. THE REFERENCE IS THE MASTER FOR THE CAMERA ONLY: open the prompt ' +
+        'by saying the attached video\'s camera move, framing and cuts are to be kept, and that everything else in it is a SYMBOLIC ' +
+        'toy mock-up, NOT to be followed faithfully: roughly who is where, which side of the screen and which way they face, and what ' +
+        'happens, nothing more. Never write that its positions, paths, poses or timing "override" the text or must be matched ' +
+        'EXACTLY: the people move freely and naturally around that rough blocking, at a real human pace. Then say the figures are ' +
+        'crude placeholders: never copy their pose, posture, gait, limb movement, gestures or rhythm (only whether someone is ' +
+        'standing, seated or lying, roughly). Say that each figure\'s two dark eyes, ' +
         'pale chest panel, dark back panel and dark toes only mark which way the body faces (front or back, face up or face down), must be obeyed for that, and are NOT rendered. Do NOT copy their ' +
         'stiff block shapes, limb movement or gestures; every person moves and acts ' +
         'naturally, like a real actor, as the text says. The figures are abstract on purpose; a take that mimics the ' +

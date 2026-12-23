@@ -449,6 +449,78 @@ def model_glb(ref):
     return p if os.path.exists(p) else None
 
 
+def _model_template(objs):
+    """What an imported model is made of, kept in this Blender for the next
+    world it builds (a live reload): the meshes stay (fake user, "koi_cache")
+    and the objects are recorded. None when it cannot be remade that way."""
+    for o in objs:
+        if o.type not in ("MESH", "EMPTY", "LIGHT") or o.constraints or len(getattr(o, "modifiers", [])) \
+                or (o.animation_data is not None and o.animation_data.action is not None) \
+                or (o.type == "MESH" and o.data.shape_keys is not None):
+            return None
+    idx = {o.name: i for i, o in enumerate(objs)}
+    recs = []
+    for o in objs:
+        d = None
+        if o.type == "MESH":
+            o.data.use_fake_user = True
+            o.data["koi_cache"] = 1
+            d = o.data.name
+        elif o.type == "LIGHT":
+            # Its own copy: the world's lights get retuned (energy) after.
+            t_ = o.data.copy()
+            t_.use_fake_user = True
+            t_["koi_cache"] = 1
+            d = t_.name
+        recs.append({
+            "name": o.name, "type": o.type, "data": d,
+            "parent": idx.get(o.parent.name) if o.parent is not None else None,
+            "mb": [list(r_) for r_ in o.matrix_basis], "mpi": [list(r_) for r_ in o.matrix_parent_inverse],
+            "rm": o.rotation_mode,
+            "ed": (o.empty_display_type, o.empty_display_size) if o.type == "EMPTY" else None,
+            "props": {k_: o[k_] for k_ in o.keys() if isinstance(o[k_], (int, float, str))},
+        })
+    return recs
+
+
+def _from_model_cache(recs):
+    """The model again from its template: new objects on the SAME meshes
+    (no glTF import, a fraction of the time). None when its data is gone."""
+    if not recs:
+        return None
+    datas = []
+    for r_ in recs:
+        d = None
+        if r_["type"] == "MESH":
+            d = bpy.data.meshes.get(r_["data"])
+            if d is None or not d.get("koi_cache"):
+                return None
+        elif r_["type"] == "LIGHT":
+            t_ = bpy.data.lights.get(r_["data"])
+            if t_ is None or not t_.get("koi_cache"):
+                return None
+            d = t_.copy()
+            d.use_fake_user = False
+            del d["koi_cache"]
+        datas.append(d)
+    objs = []
+    for r_, d in zip(recs, datas):
+        o = bpy.data.objects.new(r_["name"], d)
+        bpy.context.collection.objects.link(o)
+        if r_["ed"]:
+            o.empty_display_type, o.empty_display_size = r_["ed"]
+        for k_, v_ in r_["props"].items():
+            o[k_] = v_
+        objs.append(o)
+    for r_, o in zip(recs, objs):
+        if r_["parent"] is not None:
+            o.parent = objs[r_["parent"]]
+            o.matrix_parent_inverse = Matrix(r_["mpi"])
+        o.rotation_mode = r_["rm"]
+        o.matrix_basis = Matrix(r_["mb"])
+    return objs
+
+
 def import_model(ref, name, parent=None, cull=False):
     """Import a model under a holder empty; returns (holder, min, max) in
     the holder's frame, or None (the caller falls back to its own shape)."""
@@ -456,21 +528,32 @@ def import_model(ref, name, parent=None, cull=False):
     if not path:
         print(f"[scene3d] model not found: {ref}", file=sys.stderr)
         return None
-    before = set(bpy.data.objects)
+    # A live Blender keeps every model it imported: the next world it builds
+    # (a reload after an edit) takes it from there, unless the file changed.
     try:
-        bpy.ops.import_scene.gltf(filepath=path)
-    except Exception as e:
-        print(f"[scene3d] model import failed ({ref}): {e}", file=sys.stderr)
-        return None
-    new = [o for o in bpy.data.objects if o not in before]
+        st_ = os.stat(path)
+        ckey = f"{path}|{st_.st_mtime_ns}|{st_.st_size}|{int(bool(cull))}"
+    except OSError:
+        ckey = None
+    mcache = bpy.app.driver_namespace.setdefault("koi_model_cache", {}) if args.live else {}
+    new = _from_model_cache(mcache.get(ckey)) if ckey else None
+    if new is None:
+        before = set(bpy.data.objects)
+        try:
+            bpy.ops.import_scene.gltf(filepath=path)
+        except Exception as e:
+            print(f"[scene3d] model import failed ({ref}): {e}", file=sys.stderr)
+            return None
+        # A model's own LIGHTS stay: they are the photo's light (its candles,
+        # its lamps, its window daylight), modeled with it so the previz is
+        # lit like the photo. Cameras never come in.
+        for o in [o for o in bpy.data.objects if o not in before]:
+            if o.type == "CAMERA":
+                bpy.data.objects.remove(o, do_unlink=True)
+        new = [o for o in bpy.data.objects if o not in before]
+        if ckey and args.live:
+            mcache[ckey] = _model_template(new)
     holder = empty(name, (0, 0, 0), parent)
-    # A model's own LIGHTS stay: they are the photo's light (its candles, its
-    # lamps, its window daylight), modeled with it so the previz is lit like
-    # the photo. Cameras never come in.
-    for o in new:
-        if o.type == "CAMERA":
-            bpy.data.objects.remove(o, do_unlink=True)
-    new = [o for o in bpy.data.objects if o not in before and o is not holder]
     for o in new:
         if o.parent is None or o.parent not in new:
             o.parent = holder
@@ -674,6 +757,23 @@ def build_prop(p, parent=None):
     dark = material("darkmetal", "#3a3d42", 0.4)
     light = material("lightglow", "#fff2cc", 0.3, emission="#fff2cc")
 
+    def Lamp(x, y, z, energy, typ="POINT"):
+        """A REAL light in the fixture (a glowing surface lights nothing):
+        a place's streetlight or lamp is what lights it. "lit": false = off."""
+        if p.get("lit") is False:
+            return
+        ld = bpy.data.lights.new(f"{pid}_bulb", typ)
+        ld.energy = energy * float(p.get("intensity") or 1.0)
+        ld.color = hex_rgba(p.get("lightColor") or "#ffc98a")[:3]
+        ld.shadow_soft_size = 0.15
+        if typ == "SPOT":
+            ld.spot_size = math.radians(120)
+            ld.spot_blend = 0.5
+        lo = bpy.data.objects.new(f"{pid}_bulb", ld)
+        link(lo)
+        lo.parent = root
+        lo.location = (x * fx, y * fy, z * fz)  # a spot points down (-Z)
+
     def P(kind_, name, x, y, z, w, d, h, mat=m, rot=(0, 0, 0), taper=None):
         """Part with its BOTTOM at z, in the prop's unscaled default frame."""
         prim(kind_, f"{pid}_{name}", (x * fx, y * fy, (z + h / 2) * fz), (w * fx, d * fy, h * fz), mat, root, rot, taper)
@@ -824,6 +924,7 @@ def build_prop(p, parent=None):
         P("cylinder", "base", 0, 0, 0, 0.3, 0.3, 0.03, dark)
         P("cylinder", "pole", 0, 0, 0, 0.04, 0.04, 1.5, dark)
         P("cylinder", "shade", 0, 0, 1.4, 0.42, 0.42, 0.3, material("shade", "#efe6d0", emission="#ffd9a0"), taper=0.6)
+        Lamp(0, 0, 1.5, 80)
     elif kind == "plant":
         P("cylinder", "pot", 0, 0, 0, 0.35, 0.35, 0.4, material("pot", "#8a5a3c"), taper=1.2)
         P("sphere", "leaves", 0, 0, 0.35, 0.7, 0.7, 0.9, material("leaves", "#4f6b3a"))
@@ -952,6 +1053,7 @@ def build_prop(p, parent=None):
         P("cylinder", "pole", 0, 0, 0, 0.14, 0.14, 4.6, dark, taper=0.6)
         P("box", "arm", 0, 0.5, 4.5, 0.06, 1.1, 0.06, dark)
         P("box", "head", 0, 1.0, 4.4, 0.25, 0.4, 0.12, light)
+        Lamp(0, 1.0, 4.35, 2500, "SPOT")
     elif kind == "stall":
         P("box", "counter", 0, -0.3, 0, 2.4, 0.9, 0.9)
         for ix in (-1.15, 1.15):
@@ -1161,6 +1263,345 @@ def _look_part(v):
     return {}
 
 
+def _toy_arm_mesh(name, pts, radii, side_v, weights, segs=16):
+    """ONE piece of a toy figure's arm: a round tube along PTS (its own
+    points, shoulder first) with RADII, the bend in its own plane (SIDE_V =
+    the direction across that plane), domed at the shoulder and closed at
+    the wrist. Each vertex carries cloth_u (round the arm) and cloth_v
+    (along it, metres from the shoulder, negative downwards) for what is
+    printed on it. WEIGHTS (one per point) say how much each ring follows
+    the elbow: returned per vertex, for the hook that bends it."""
+    bm = bmesh.new()
+    vw = []
+    lu = bm.verts.layers.float.new("cloth_u")
+    lv = bm.verts.layers.float.new("cloth_v")
+    rings, s_acc = [], 0.0
+    for i, (p_, r_) in enumerate(zip(pts, radii)):
+        if i:
+            s_acc += (p_ - pts[i - 1]).length
+        t_ = (pts[min(i + 1, len(pts) - 1)] - pts[max(i - 1, 0)]).normalized()
+        n2 = t_.cross(side_v).normalized()
+        ring = []
+        for j in range(segs):
+            a_ = 2 * math.pi * j / segs
+            v_ = bm.verts.new(p_ + (side_v * math.cos(a_) + n2 * math.sin(a_)) * r_)
+            v_[lu] = a_ * r_
+            v_[lv] = -s_acc
+            ring.append(v_)
+            vw.append(weights[i])
+        rings.append(ring)
+    for a_, b_ in zip(rings, rings[1:]):
+        for j in range(segs):
+            bm.faces.new((a_[j], a_[(j + 1) % segs], b_[(j + 1) % segs], b_[j]))
+    # The shoulder: a dome over the top ring; the wrist: closed flat.
+    top_t = (pts[0] - pts[1]).normalized()
+    prev = rings[0]
+    for q in (0.45, 0.8):
+        n2 = (-top_t).cross(side_v).normalized()
+        r_ = radii[0] * math.cos(q * math.pi / 2)
+        c_ = pts[0] + top_t * radii[0] * 0.5 * math.sin(q * math.pi / 2)  # a low dome
+        ring = []
+        for j in range(segs):
+            a_ = 2 * math.pi * j / segs
+            v_ = bm.verts.new(c_ + (side_v * math.cos(a_) + n2 * math.sin(a_)) * r_)
+            v_[lu] = a_ * r_
+            v_[lv] = radii[0] * q
+            ring.append(v_)
+            vw.append(0.0)
+        for j in range(segs):
+            bm.faces.new((ring[j], ring[(j + 1) % segs], prev[(j + 1) % segs], prev[j]))
+        prev = ring
+    bm.faces.new(prev[::-1])
+    bm.faces.new(rings[-1])
+    bm.normal_update()
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    for f_ in me.polygons:
+        f_.use_smooth = True
+    return me, vw
+
+
+def _toy_hand_mesh(name, center, down_v, side_v, Ro, Ri, thick, wrist, rp, segs=28, gap=62.0):
+    """A toy figure's hand, the flat C of a construction-toy figure: a thick
+    flat ring round CENTER, open at its far end (along DOWN_V), lying in the
+    plane of DOWN_V and SIDE_V (its hole runs across the forearm, so what it
+    holds passes through it), on a round peg (radius RP) from WRIST."""
+    bm = bmesh.new()
+    axis = down_v.cross(side_v).normalized()
+    g = math.radians(gap) / 2
+    cols = []
+    for i in range(segs + 1):
+        ph = g + (2 * math.pi - 2 * g) * i / segs  # 0 = the open end
+        dir_ = down_v * math.cos(ph) + side_v * math.sin(ph)
+        cols.append([bm.verts.new(center + dir_ * r_ + axis * z_)
+                     for r_, z_ in ((Ri, -thick / 2), (Ro, -thick / 2), (Ro, thick / 2), (Ri, thick / 2))])
+    for a_, b_ in zip(cols, cols[1:]):
+        for j in range(4):
+            f_ = bm.faces.new((a_[j], a_[(j + 1) % 4], b_[(j + 1) % 4], b_[j]))
+            f_.smooth = j in (1, 3)  # the round outer and inner walls
+    bm.faces.new(cols[0][::-1])
+    bm.faces.new(cols[-1])
+    # The peg: wrist to the back of the C.
+    base = center - down_v * (Ro - 0.2 * (Ro - Ri))
+    n2 = down_v.cross(side_v).normalized()
+    peg = []
+    for c_ in (wrist, base):
+        peg.append([bm.verts.new(c_ + (side_v * math.cos(2 * math.pi * j / 12) + n2 * math.sin(2 * math.pi * j / 12)) * rp)
+                    for j in range(12)])
+    for j in range(12):
+        f_ = bm.faces.new((peg[0][j], peg[0][(j + 1) % 12], peg[1][(j + 1) % 12], peg[1][j]))
+        f_.smooth = True
+    bm.faces.new(peg[0][::-1])
+    bm.faces.new(peg[1])
+    bm.normal_update()
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    return me
+
+
+def _hex_srgb(h):
+    """A hex colour as written (sRGB 0..1): what a picture stores."""
+    h = str(h or "#b8b8b8").lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    try:
+        return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except ValueError:
+        return (0.72, 0.72, 0.72)
+
+
+class _ClothPrint:
+    """The details of a figure's clothes PRINTED on its trunk, never modelled
+    (user rule, 22/12/2026: "si hay botones, o una chaqueta, o una camisa a
+    cuadros... que sean dibujos, nunca en 3D"): lapels, buttons, collar,
+    pockets, a belt, a tie are shapes drawn, in the figure's units (x across,
+    z up; the trunk spans x ±0.6·torso_w, z 0.8..1.46), into two pictures
+    laid on the trunk: FRONT (only on its front face) and AROUND (bands right
+    round it: a belt, a waistband)."""
+
+    def __init__(self, torso_w, W=512, H=768, ss=2):
+        import numpy as np
+        self.np, self.W, self.H, self.ss = np, W, H, ss
+        self.x0, self.x1, self.z0, self.z1 = -0.6 * torso_w, 0.6 * torso_w, 0.8, 1.46
+        xs = (np.arange(W * ss) + 0.5) / (W * ss) * (self.x1 - self.x0) + self.x0
+        zs = (np.arange(H * ss) + 0.5) / (H * ss) * (self.z1 - self.z0) + self.z0
+        self.X, self.Z = np.meshgrid(xs, zs)  # row 0 = the bottom (a picture's first row)
+        self.pics = {"front": np.zeros((H * ss, W * ss, 4), np.float32),
+                     "around": np.zeros((H * ss, W * ss, 4), np.float32)}
+        self.used = set()
+        self.ops = []  # (depth, order, which, shape): the outermost painted last
+
+    def _paint(self, which, mask, col):
+        c_ = _hex_srgb(col)
+        pic = self.pics[which]
+        pic[mask] = (c_[0], c_[1], c_[2], 1.0)
+        self.used.add(which)
+
+    def _rect_mask(self, x, z, w, h, tilt):
+        np = self.np
+        dx, dz = self.X - x, self.Z - z
+        if tilt:
+            c_, s_ = math.cos(tilt), math.sin(tilt)
+            dx, dz = dx * c_ - dz * s_, dx * s_ + dz * c_
+        return (np.abs(dx) <= w / 2) & (np.abs(dz) <= h / 2)
+
+    def rect(self, x, z, w, h, col, tilt=0.0, which="front", depth=0.0):
+        """A box w × h centred at (x, z), turned by TILT (as rot y). DEPTH:
+        how far out it lies (what lies further out covers the rest)."""
+        self.ops.append((depth, len(self.ops), which, ("rect", x, z, w, h, tilt), col))
+
+    def circle(self, x, z, r, col, depth=0.0):
+        self.ops.append((depth, len(self.ops), "front", ("circle", x, z, r), col))
+
+    def band(self, z, h, col, depth=0.0):
+        self.rect(0.0, z, 100.0, h, col, which="around", depth=depth)
+
+    def images(self, name):
+        """{front, around}: the pictures drawn (none when nothing was)."""
+        for _d, _i, which, sh, col in sorted(self.ops, key=lambda o_: (o_[0], o_[1])):
+            if sh[0] == "rect":
+                self._paint(which, self._rect_mask(*sh[1:]), col)
+            else:
+                self._paint(which, (self.X - sh[1]) ** 2 + (self.Z - sh[2]) ** 2 <= sh[3] * sh[3], col)
+        np, ss, out = self.np, self.ss, {}
+        for which in sorted(self.used):
+            a = self.pics[which].reshape(self.H, ss, self.W, ss, 4)
+            al = a[..., 3].mean(axis=(1, 3))
+            rgb = (a[..., :3] * a[..., 3:4]).sum(axis=(1, 3)) / np.maximum(a[..., 3].sum(axis=(1, 3)), 1e-6)[..., None]
+            px = np.concatenate([rgb, al[..., None]], axis=2).astype(np.float32)
+            nm = f"cloth_{name}_{which}"
+            old = bpy.data.images.get(nm)
+            if old is not None:
+                bpy.data.images.remove(old)
+            img = bpy.data.images.new(nm, self.W, self.H, alpha=True)
+            img.pixels.foreach_set(px.ravel())
+            img.pack()
+            out[which] = img
+        return out
+
+
+def _cloth_pattern(part, trim_hex):
+    """The printed pattern of a garment (its "pattern"): None, or {kind,
+    color, color2, spacing, width, direction} in metres. A bare "stripes"
+    (older looks) = the trim's horizontal stripes."""
+    p_ = part.get("pattern") if isinstance(part, dict) else None
+    if not p_:
+        return None
+    if isinstance(p_, str):
+        p_ = {"kind": p_}
+    if not isinstance(p_, dict):
+        return None
+    kind = str(p_.get("kind") or "").lower()
+    kind = {"striped": "stripes", "stripe": "stripes", "pinstriped": "pinstripe", "check": "checks",
+            "checked": "checks", "gingham": "checks", "tartan": "plaid", "polka": "dots", "dotted": "dots"}.get(kind, kind)
+    defs = {"pinstripe": (0.03, 0.004, "vertical"), "stripes": (0.12, 0.03, "horizontal"),
+            "checks": (0.04, 0.02, None), "plaid": (0.09, 0.03, None), "dots": (0.05, 0.008, None)}
+    if kind not in defs:
+        return None
+    sp_, wd_, dr_ = defs[kind]
+    try:
+        sp_ = float(p_.get("spacing") or sp_)
+        wd_ = float(p_.get("width") or wd_)
+    except (TypeError, ValueError):
+        pass
+    return {"kind": kind, "color": p_.get("color") or trim_hex, "color2": p_.get("color2"),
+            "spacing": max(0.004, sp_), "width": max(0.0005, min(wd_, sp_)),
+            "direction": str(p_.get("direction") or dr_ or "vertical").lower()}
+
+
+def cloth_material(name, base_hex, pattern=None, prints=None, below=None, band=None, rough=0.55):
+    """A garment's material with what is PRINTED on it: its pattern (stripes,
+    checks, dots: in metres on the piece, see cloth_scale), the trunk's
+    pictures (_ClothPrint), skin below a short sleeve (BELOW = (local z,
+    hex)), a cuff (BAND = (local z0, z1, hex))."""
+    m = material(name, base_hex, rough)
+    if m.get("cloth") or STYLE == "sketch" or not (pattern or prints or below or band):
+        return m
+    m["cloth"] = True
+    nt = m.node_tree
+    N = nt.nodes.new
+    L = nt.links.new
+    bsdf = nt.nodes.get("Principled BSDF")
+    tc = N("ShaderNodeTexCoord")
+    loc = N("ShaderNodeSeparateXYZ")  # the piece's own unit coordinates
+    L(tc.outputs["Object"], loc.inputs[0])
+    # A one-piece arm carries its own coordinates (cloth_u round it, cloth_v
+    # along it in metres): cloth_uv 1 on it.
+    uvf_ = N("ShaderNodeAttribute")
+    uvf_.attribute_type = "OBJECT"
+    uvf_.attribute_name = "cloth_uv"
+    au_ = N("ShaderNodeAttribute")
+    au_.attribute_name = "cloth_u"
+    av_ = N("ShaderNodeAttribute")
+    av_.attribute_name = "cloth_v"
+
+    def mixc(fac, a, b):
+        mx = N("ShaderNodeMix")
+        mx.data_type = "RGBA"
+        L(fac, mx.inputs[0]) if not isinstance(fac, (int, float)) else None
+        if isinstance(fac, (int, float)):
+            mx.inputs[0].default_value = fac
+        for sock, v in ((mx.inputs[6], a), (mx.inputs[7], b)):
+            if isinstance(v, str):
+                sock.default_value = hex_rgba(v)
+            else:
+                L(v, sock)
+        return mx.outputs[2]
+
+    def math_(op, a, b=None):
+        n_ = N("ShaderNodeMath")
+        n_.operation = op
+        for i_, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n_.inputs[i_].default_value = float(v)
+            else:
+                L(v, n_.inputs[i_])
+        return n_.outputs[0]
+
+    col = None
+    if pattern:
+        at = N("ShaderNodeAttribute")
+        at.attribute_type = "OBJECT"
+        at.attribute_name = "cloth_scale"
+        vm = N("ShaderNodeVectorMath")
+        vm.operation = "MULTIPLY"
+        L(tc.outputs["Object"], vm.inputs[0])
+        L(at.outputs["Vector"], vm.inputs[1])
+        met = N("ShaderNodeSeparateXYZ")  # metres on the piece
+        L(vm.outputs[0], met.inputs[0])
+        # Across the piece: a block's front runs along x and its sides along y;
+        # round round a cylinder (cloth_round 1) it is the arc's length.
+        flat_ = math_("ADD", met.outputs[0], met.outputs[1])
+        arc_ = math_("MULTIPLY", math_("ARCTAN2", met.outputs[0], met.outputs[1]),
+                     math_("SQRT", math_("ADD", math_("MULTIPLY", met.outputs[0], met.outputs[0]),
+                                         math_("MULTIPLY", met.outputs[1], met.outputs[1]))))
+        rnd_ = N("ShaderNodeAttribute")
+        rnd_.attribute_type = "OBJECT"
+        rnd_.attribute_name = "cloth_round"
+        across = math_("ADD", math_("MULTIPLY", flat_, math_("SUBTRACT", 1.0, rnd_.outputs["Fac"])),
+                       math_("MULTIPLY", arc_, rnd_.outputs["Fac"]))
+        up = met.outputs[2]
+        across = math_("ADD", math_("MULTIPLY", across, math_("SUBTRACT", 1.0, uvf_.outputs["Fac"])),
+                       math_("MULTIPLY", au_.outputs["Fac"], uvf_.outputs["Fac"]))
+        up = math_("ADD", math_("MULTIPLY", up, math_("SUBTRACT", 1.0, uvf_.outputs["Fac"])),
+                   math_("MULTIPLY", av_.outputs["Fac"], uvf_.outputs["Fac"]))
+        sp_, wd_ = pattern["spacing"], pattern["width"]
+
+        def lines(coord, width):  # 1 on a stripe WIDTH wide every SPACING
+            return math_("LESS_THAN", math_("FRACT", math_("DIVIDE", coord, sp_)), width / sp_)
+        kind = pattern["kind"]
+        if kind in ("pinstripe", "stripes"):
+            fac = lines(up if pattern["direction"].startswith("h") else across, wd_)
+        elif kind in ("checks", "plaid"):
+            fac = math_("MULTIPLY", math_("ADD", lines(across, sp_ / 2 if kind == "checks" else wd_),
+                                          lines(up, sp_ / 2 if kind == "checks" else wd_)), 0.5)
+        else:  # dots: a round dot on every cell
+            du = math_("SUBTRACT", math_("FRACT", math_("DIVIDE", across, sp_)), 0.5)
+            dv = math_("SUBTRACT", math_("FRACT", math_("DIVIDE", up, sp_)), 0.5)
+            dist = math_("SQRT", math_("ADD", math_("MULTIPLY", du, du), math_("MULTIPLY", dv, dv)))
+            fac = math_("LESS_THAN", dist, wd_ / sp_)
+        col = mixc(fac, base_hex, pattern["color"])
+        if kind == "plaid" and pattern.get("color2"):  # its thin crossing lines
+            thin = math_("MAXIMUM", lines(math_("ADD", across, sp_ / 2), wd_ / 4), lines(math_("ADD", up, sp_ / 2), wd_ / 4))
+            col = mixc(thin, col, pattern["color2"])
+    if col is None:
+        col = mixc(0.0, base_hex, base_hex)
+    if prints:
+        uv = N("ShaderNodeCombineXYZ")
+        L(math_("ADD", math_("DIVIDE", loc.outputs[0], 1.2), 0.5), uv.inputs[0])
+        L(math_("ADD", loc.outputs[2], 0.5), uv.inputs[1])
+        for which in ("around", "front"):
+            img = prints.get(which)
+            if img is None:
+                continue
+            tx = N("ShaderNodeTexImage")
+            tx.image = img
+            tx.extension = "EXTEND"
+            L(uv.outputs[0], tx.inputs[0])
+            a_ = tx.outputs["Alpha"]
+            if which == "front":  # only on the trunk's front face (+y)
+                mr = N("ShaderNodeMapRange")
+                mr.inputs["From Min"].default_value = 0.3
+                mr.inputs["From Max"].default_value = 0.45
+                L(loc.outputs[1], mr.inputs["Value"])
+                a_ = math_("MULTIPLY", a_, mr.outputs["Result"])
+            col = mixc(a_, col, tx.outputs["Color"])
+    # Where along the piece: its own z, or on a one-piece arm cloth_v.
+    pos_ = math_("ADD", math_("MULTIPLY", loc.outputs[2], math_("SUBTRACT", 1.0, uvf_.outputs["Fac"])),
+                 math_("MULTIPLY", av_.outputs["Fac"], uvf_.outputs["Fac"]))
+    if below:
+        col = mixc(math_("LESS_THAN", pos_, below[0]), col, below[1])
+    if band:
+        inb = math_("MULTIPLY", math_("GREATER_THAN", pos_, band[0]), math_("LESS_THAN", pos_, band[1]))
+        col = mixc(inb, col, band[2])
+    L(col, bsdf.inputs["Base Color"])
+    return m
+
+
 def build_block_figure(c, idx):
     """The TOY FIGURE (user rule): each character is built as who it really is
     from toy pieces, like a film shot with toy figures: its build (man,
@@ -1204,36 +1645,45 @@ def build_block_figure(c, idx):
     P = lambda kind, name, loc, size, mat, **kw: instance(kind, f"{cid}_{name}", K(*loc), K(*size), mat, hips, **kw)
     # The trunk: a block from just above the crotch (0.8 m) to the shoulders
     # (1.46 m), wider at the shoulders, rounded edges; a short neck above it.
-    P("toyblock", "torso", (0, 0, 1.13), (torso_w, 0.2, 0.66), topm)
+    torso_ob = P("toyblock", "torso", (0, 0, 1.13), (torso_w, 0.2, 0.66), topm)
     P("cylinder", "neckm", (0, 0, 1.49), (0.09, 0.09, 0.07), skin)
-    # The clothes' details, as a toy figure's are moulded and painted (user
-    # rule, 19/12/2026: never one flat colour): lapels, the shirt in the V,
-    # buttons, collar, pockets, a belt. trim: the colour of those details.
-    trim = M("trim", top.get("trim") or _mix_hex(top_c, "#141418", 0.55), 0.5)
-    btn_m = M("buttons", top.get("buttons") or _mix_hex(top_c, "#101014", 0.72), 0.35)
-    shade = M("topshade", _mix_hex(top_c, "#000000", 0.18), 0.6)
-    shirt_m = M("inner", inner_c or "#e8e6e0", 0.55)
-    opened = bool(top.get("open")) or bool(inner_c and top_kind in ("jacket", "coat", "vest"))
+    # The clothes' details (user rules: never one flat colour, 19/12/2026;
+    # PRINTED, never modelled, 22/12/2026): lapels, the shirt in the V,
+    # buttons, collar, pockets, a belt are drawn on the trunk (_ClothPrint).
+    # trim: the colour of those details.
+    trim = top.get("trim") or _mix_hex(top_c, "#141418", 0.55)
+    btn_m = top.get("buttons") or _mix_hex(top_c, "#101014", 0.72)
+    shade = _mix_hex(top_c, "#000000", 0.18)
+    shirt_m = inner_c or "#e8e6e0"
+    # Open when it says so; unsaid, a jacket / coat / vest with a top under it.
+    opened = bool(top.get("open")) if "open" in top else bool(inner_c and top_kind in ("jacket", "coat", "vest"))
+    double = str(top.get("cut") or "").lower() in ("double_breasted", "double")
+    prn = _ClothPrint(torso_w)
 
     def front(name, x, z, w, hgt, mat, d=0.008, tilt=0.0, kind="box"):
-        """A flat detail on the trunk's front face (y 0.1)."""
-        return P(kind, name, (x, 0.1 + d / 2 - 0.002, z), (w, d, hgt), mat, rot=(0, tilt, 0))
+        """A detail printed on the trunk's front (D: how thick it was
+        moulded: the thicker lies on top)."""
+        prn.rect(x, z, w, hgt, mat, tilt, depth=d)
 
     def button(name, x, z, mat=btn_m, r=0.022):
-        return P("cylinder", name, (x, 0.103, z), (r, r, 0.008), mat, rot=(math.pi / 2, 0, 0))
+        prn.circle(x, z, r / 2, mat, depth=0.011)
 
     def ring(name, z, hgt, mat):
-        """A band right round the trunk at height z (it widens to the top)."""
-        t = max(0.0, min(1.0, (z - 0.8) / 0.66))
-        return P("box", name, (0, 0, z), (torso_w * (1 + 0.14 * t) + 0.012, 0.212, hgt), mat)
+        """A band printed right round the trunk at height z."""
+        prn.band(z, hgt, mat)
 
     if top_kind in ("jacket", "coat", "uniform", "vest"):
         if not opened:
             if top_kind != "uniform":
                 front("vneck", 0, 1.39, 0.075, 0.13, shirt_m, d=0.006)
-            front("placket", 0, 1.08, 0.006, 0.44, trim, d=0.009)
-            for i, z in enumerate((1.22, 1.1, 0.98) if top_kind == "coat" else (1.2, 1.06)):
-                button(f"button{i}", 0.022, z)
+            if not double:
+                front("placket", 0, 1.08, 0.006, 0.44, trim, d=0.009)
+            rows_ = (1.22, 1.1, 0.98) if top_kind == "coat" else (1.2, 1.06)
+            if top_kind == "vest":  # a waistcoat: a row of small buttons down its front
+                rows_ = (1.3, 1.2, 1.1, 1.0, 0.9)
+            for i, z in enumerate(rows_):
+                for bx_ in ((-0.05, 0.05) if double else (0.022,)):
+                    button(f"button{i}", bx_, z, r=0.018 if top_kind == "vest" else 0.022)
         for sx in (-1, 1):
             front(f"lapel{sx}", sx * 0.047, 1.37, 0.034, 0.2, trim, d=0.01, tilt=sx * 0.35)
         if top_kind == "uniform":
@@ -1256,18 +1706,19 @@ def build_block_figure(c, idx):
         front("pouch", 0, 0.95, torso_w * 0.62, 0.13, shade, d=0.01)
         for sx in (-1, 1):
             front(f"string{sx}", sx * 0.025, 1.36, 0.008, 0.11, shirt_m, d=0.01)
-    if str(top.get("pattern") or "").lower() in ("stripes", "striped"):
-        for i in range(5):
-            ring(f"stripe{i}", 0.88 + i * 0.12, 0.03, trim)
+    top_pat = _cloth_pattern(top, trim)
+    bot_pat = _cloth_pattern(bottom, _mix_hex(bot_c, "#141418", 0.55))
     acc_kinds = [str(_look_part(a).get("kind") or "").lower() for a in (L.get("accessories") or [])]
     if top_kind == "dress":
         ring("waistband", 0.87, 0.03, trim)
     elif bot_kind in ("trousers", "shorts", "jeans") and top_kind != "coat" and "belt" not in acc_kinds:
-        ring("belt", 0.83, 0.03, M("belt", "#1d1a17", 0.45))
-        front("buckle", 0, 0.83, 0.04, 0.03, M("buckle", "#c8c6c0", 0.25), d=0.012)
-    if inner_c or top_kind in ("jacket", "coat", "vest") and top.get("open"):
+        ring("belt", 0.83, 0.03, "#1d1a17")
+        front("buckle", 0, 0.83, 0.04, 0.03, "#c8c6c0", d=0.012)
+    if opened and top_kind in ("jacket", "coat", "vest"):
         # An open jacket / coat / vest: the top worn under it shows down the front.
-        P("box", "inner", (0, 0.1, 1.15), (0.11, 0.012, 0.6), M("inner", inner_c or "#e8e6e0", 0.55))
+        prn.rect(0, 1.15, 0.11, 0.6, inner_c or "#e8e6e0", depth=0.004)
+    topm = cloth_material(f"top_{cid}", top_c, top_pat)
+    botm = cloth_material(f"bottom_{cid}", bot_c, bot_pat)
     if top_kind == "coat":
         P("toyblock", "coattail", (0, 0, 0.7), (torso_w + 0.03, 0.22, 0.28), topm)
     if top_kind == "hoodie":
@@ -1340,30 +1791,22 @@ def build_block_figure(c, idx):
     elif hw_kind in ("beanie", "wool_hat", "beret"):
         H("dome", "beanie", (0, -0.005, 1.745), (0.226, 0.226, 0.13), hw_m)
         H("cylinder", "beanieband", (0, -0.005, 1.7), (0.226, 0.226, 0.03), hw_m)
-    fh = _look_part(L.get("facialHair"))
-    fh_kind = str(fh.get("kind") or "none").lower()
-    fh_c = fh.get("color") or hair_c
-    if fh_kind == "beard":
-        H("sphere", "beard", (0, 0.025, 1.535), (0.2, 0.16, 0.12), M("beard", fh_c))
-    elif fh_kind == "stubble":
-        H("sphere", "stubble", (0, 0.02, 1.54), (0.205, 0.17, 0.1), M("stubble", _mix_hex(skin_c, fh_c, 0.45), 0.7))
-    if fh_kind in ("moustache", "mustache", "beard"):
-        FD("box", "moustache", 0, 1.587, 0.055, 0.008, 0.014, M("beard", fh_c), out=0.003, into=headset)
-    if female:  # lashes and a touch of blush
-        blush = M("blush", "#e9a08f", 0.6)
-        for sx in (-1, 1):
-            FD("box", f"lash{sx}", sx * 0.062, 1.66, 0.018, 0.004, 0.005, dark, tilt=sx * 0.6, into=headset)
-            FD("sphere", f"blush{sx}", sx * 0.064, 1.598, 0.026, 0.004, 0.016, blush, out=0.001, into=headset)
+    # The face shows ONLY its two eyes and two brows (user, 21/12/2026: "solo
+    # los ojos y las cejas en las caras, el resto de cosas no"): no
+    # moustache, beard, stubble, lashes or blush; the video model reads any
+    # other mark on the head as a mouth or a feature to copy. facialHair stays
+    # in the look for the video prompt; the figure does not draw it.
     acc = [_look_part(a) for a in (L.get("accessories") or []) if _look_part(a)]
     gloves_c = None
     for a in acc:
         kind = str(a.get("kind") or "").lower()
-        am = M(f"acc_{kind}", a.get("color") or "#2a2a2e")
+        acol = a.get("color") or "#2a2a2e"
+        am = M(f"acc_{kind}", acol)
         if kind == "scarf":
             P("cylinder", "scarf", (0, 0, 1.5), (0.16, 0.16, 0.05), am)
-            P("box", "scarfend", (0.04, 0.105, 1.36), (0.05, 0.02, 0.24), am)
+            prn.rect(0.04, 1.36, 0.05, 0.24, acol, depth=0.03)
         elif kind == "tie":
-            P("box", "tie", (0, 0.103, 1.3), (0.035, 0.012, 0.25), am)
+            prn.rect(0, 1.3, 0.035, 0.25, acol, depth=0.014)
         elif kind in ("glasses", "sunglasses"):
             gm = am if kind == "glasses" else M("acc_sunglasses", a.get("color") or "#111114")
             for sx in (-1, 1):
@@ -1378,19 +1821,29 @@ def build_block_figure(c, idx):
             for sx in (-1, 1):
                 H("cylinder", f"muff{sx}", (sx * 0.112, 0, 1.62), (0.08, 0.08, 0.045), am, rot=(0, math.pi / 2, 0))
         elif kind == "belt":
-            P("box", "belt", (0, 0, 0.83), (torso_w + 0.012, 0.212, 0.03), am)
+            prn.band(0.83, 0.03, acol)
         elif kind == "backpack":
             P("toyblock", "backpack", (0, -0.16, 1.15), (0.26, 0.12, 0.32), am)
         elif kind == "apron":
-            P("box", "apron", (0, 0.106, 0.98), (torso_w - 0.06, 0.01, 0.62), am)
+            prn.rect(0, 1.13, torso_w - 0.06, 0.66, acol, depth=0.02)
         elif kind == "bag":
             P("toyblock", "bag", (torso_w / 2 + 0.06, 0, 0.86), (0.07, 0.2, 0.16), am)
         elif kind in ("hi_vis", "vest_stripes", "reflective"):
-            P("box", "stripe", (0, 0, 0.98), (torso_w + 0.01, 0.205, 0.03), am)
+            prn.band(0.98, 0.03, acol)
+        elif kind == "sash":  # across the chest, right shoulder to left hip
+            prn.rect(0.0, 1.13, 0.065, 0.72, acol, tilt=0.5, depth=0.03)
+            prn.rect(-0.17, 0.86, 0.07, 0.04, a.get("color2") or "#d4af37", tilt=0.5, depth=0.031)
+        elif kind == "pocket_square":  # on the left breast pocket
+            prn.rect(-0.085, 1.34, 0.05, 0.022, acol, depth=0.026)
+        elif kind == "chain":  # a fine chain round the neck, in the open collar
+            for sx_ in (-1, 1):
+                prn.rect(sx_ * 0.018, 1.405, 0.005, 0.07, acol, tilt=-sx_ * 0.5, depth=0.026)
         elif kind == "gloves":
             gloves_c = a.get("color") or "#2a2a2e"
         elif kind == "badge":
-            P("box", "badge", (-0.08, 0.103, 1.3), (0.04, 0.01, 0.05), M("acc_badge", a.get("color") or "#d4b04a"))
+            prn.circle(-0.08, 1.3, 0.022, a.get("color") or "#d4b04a", depth=0.025)
+    # Everything printed on the trunk, on its material.
+    torso_ob.material_slots[0].material = cloth_material(f"torso_{cid}", top_c, top_pat, prints=prn.images(cid))
     neck = empty(f"{cid}_neck", K(0, 0, 1.49), hips)
     # Two legs (trousers, or bare under shorts / a skirt / a dress), each in
     # its shoe planted on the floor (see _ground_feet).
@@ -1421,11 +1874,56 @@ def build_block_figure(c, idx):
     face["_rest"] = {n: (o.location.copy(), o.scale.copy()) for n, o in face.items()}
     parts["face"] = face
     sleeves = str(top.get("sleeves") or SLEEVES.get(top_kind, "long")).lower()
-    arm_top = M("sleeve", inner_c) if (top_kind == "vest" and inner_c) else topm
+    arm_hex, arm_pat = (inner_c, None) if (top_kind == "vest" and inner_c) else (top_c, top_pat)
+    arm_top = cloth_material(f"sleeve_{cid}", arm_hex, arm_pat)
     base_m = arm_top if sleeves == "long" else skin
+    # A short sleeve is printed on the upper arm (skin below it); a jacket's
+    # shirt cuff on the forearm's wrist end: never pieces of their own.
     hand_m = M("gloves", gloves_c) if gloves_c else skin
     bend = math.radians(ARM_BEND)
     down = Vector((0, math.sin(bend), -math.cos(bend)))  # the forearm, elbow to wrist
+    # ONE piece from the shoulder to the wrist, bent at the elbow, no joint
+    # showing (user, 22/12/2026: "los brazos de una pieza, sin la bola en el
+    # codo"). Its path, from the shoulder pivot (0, 0, 0): straight down,
+    # round the bend, straight to the wrist; metres.
+    rb_ = 0.07 * k
+    up_len = TOY_UPPER * k
+    off_ = rb_ * math.tan(bend / 2)
+    top_ = Vector((0, 0, -0.02 * k))  # its dome level with the trunk's top, never above it
+    elb0 = Vector((0, 0, -up_len))
+    wrist0 = elb0 + down * (TOY_FORE * k)
+    path_, rad_, wt_ = [], [], []
+    r_up, r_el, r_wr = 0.062 * k, 0.056 * k, 0.047 * k
+    a0_, a1_ = elb0 + Vector((0, 0, off_)), elb0 + down * off_
+    for i in range(6):
+        u_ = i / 6
+        path_.append(top_.lerp(a0_, u_))
+        rad_.append(r_up + (r_el - r_up) * u_)
+        wt_.append(0.0)
+    cc_ = a0_ + Vector((0, 1, 0)) * rb_  # the bend's centre (forwards of the arm)
+    for i in range(7):
+        th = bend * i / 6
+        path_.append(cc_ + Vector((0, -math.cos(th), -math.sin(th))) * rb_)
+        rad_.append(r_el)
+        wt_.append(i / 6)
+    for i in range(1, 7):
+        u_ = i / 6
+        path_.append(a1_.lerp(wrist0, u_))
+        rad_.append(r_el + (r_wr - r_el) * u_)
+        wt_.append(1.0)
+    s_wr = sum((path_[i] - path_[i - 1]).length for i in range(1, len(path_)))
+    # A short sleeve printed on the arm's top (skin below it); a jacket's
+    # shirt cuff printed at the wrist: never pieces of their own.
+    if sleeves == "long":
+        arm_m = arm_top
+        if top_kind in ("jacket", "coat"):
+            arm_m = cloth_material(f"armcuff_{cid}", arm_hex, arm_pat, band=(-s_wr + 0.012 * k, -s_wr + 0.045 * k, shirt_m))
+    elif sleeves == "short":
+        arm_m = cloth_material(f"shortsleeve_{cid}", arm_hex, arm_pat, below=(-0.2 * k, skin_c))
+    else:
+        arm_m = skin
+    # The hand: a C clamp just past the wrist; what it holds sits in its hole.
+    GRIP = TOY_FORE + 0.07
     for side, sx in (("L", -1), ("R", 1)):
         x = sx * arm_x * k
         sh = empty(f"{cid}_shoulder{side}", (x, 0, 1.45 * k), hips)
@@ -1435,22 +1933,64 @@ def build_block_figure(c, idx):
         # backwards there (x), never out to the sides. The elbow empty never
         # turns: the bend is moulded in.
         elb = Vector((x, 0, (1.45 - TOY_UPPER) * k))
-        instance("toyarm", f"{cid}_upperarm{side}", (x, 0, 1.3 * k), K(0.124, 0.126, 0.37), base_m, sh, taper=3.0)
-        if sleeves == "short":
-            instance("toyarm", f"{cid}_sleeve{side}", (x, 0, 1.37 * k), K(0.134, 0.136, 0.24), arm_top, sh, taper=1.8)
-        instance("sphere", f"{cid}_elbowm{side}", tuple(elb), K(0.104, 0.106, 0.104), base_m, el)
-        instance("toyarm", f"{cid}_forearm{side}", tuple(elb + down * (0.13 * k)), K(0.106, 0.108, 0.29), base_m, el,
-                 rot=(bend, 0, 0), taper=2.7)
-        if sleeves == "long" and top_kind in ("jacket", "coat"):  # the shirt's cuff at the wrist
-            instance("cylinder", f"{cid}_cuff{side}", tuple(elb + down * (0.262 * k)), K(0.084, 0.084, 0.03), shirt_m, el,
-                     rot=(bend, 0, 0))
-        instance("cylinder", f"{cid}_hand{side}", tuple(elb + down * (0.305 * k)), K(0.075, 0.075, 0.07), hand_m, el,
-                 rot=(math.pi / 2 + bend, 0, 0))
+        for nm_ in (f"{cid}_arm{side}", f"{cid}_hand{side}"):
+            old_ = bpy.data.meshes.get(nm_)
+            if old_ is not None and old_.users == 0:
+                bpy.data.meshes.remove(old_)
+        arm_me, arm_w = _toy_arm_mesh(f"{cid}_arm{side}", path_, rad_, Vector((1, 0, 0)), wt_)
+        arm_ob = bpy.data.objects.new(f"{cid}_arm{side}", arm_me)
+        link(arm_ob)
+        arm_ob.parent = sh
+        arm_ob.location = (0, 0, 0)
+        # Still one piece when something bends the elbow (a Blender layer
+        # stirring a pot): the forearm's rings follow the elbow by a hook,
+        # the bend's rings part way, so the arm bends and never breaks.
+        vg_ = arm_ob.vertex_groups.new(name="elbow")
+        for vi_, w_ in enumerate(arm_w):
+            if w_ > 0:
+                vg_.add([vi_], w_, "REPLACE")
+        hk_ = arm_ob.modifiers.new("elbow", "HOOK")
+        hk_.object = el
+        hk_.vertex_group = "elbow"
+        hk_.falloff_type = "NONE"
+        hk_.matrix_inverse = Matrix.Translation(Vector((0, 0, up_len)))
+        arm_ob.data.materials.append(None)
+        arm_ob.material_slots[0].link = "OBJECT"
+        arm_ob.material_slots[0].material = arm_m
+        arm_ob["cloth_uv"] = 1.0
+        # Where the hand holds (the hold's grip point, read as the "forearm"'s
+        # far end by _hand_world / _hand_at): the centre of the C.
+        fa_ = empty(f"{cid}_forearm{side}", tuple(elb), el)
+        fa_.rotation_euler = (bend, 0, 0)
+        fa_.scale = (1, 1, 2 * (GRIP - 0.0) * k)
+        # Where a held thing sits: the hole's centre, its local -y the way the
+        # hole runs (what is held passes through it that way).
+        gp_ = empty(f"{cid}_grip{side}", tuple(elb + down * (GRIP * k)), el)
+        gp_.rotation_euler = (bend, 0, 0)
+        hand_ob = bpy.data.objects.new(f"{cid}_hand{side}", _toy_hand_mesh(
+            f"{cid}_hand{side}", down * (GRIP * k), down, Vector((1, 0, 0)), 0.06 * k, 0.034 * k, 0.088 * k,  # as thick as the wrist, like the toy's
+            wrist0 - elb0 - down * (0.01 * k), 0.034 * k))
+        bv_ = hand_ob.modifiers.new("round", "BEVEL")
+        bv_.width = 0.007 * k
+        bv_.segments = 3
+        bv_.limit_method = "ANGLE"
+        link(hand_ob)
+        # On the grip, so the hand turns at the wrist like a construction-toy
+        # hand (the grip's local z is the forearm: a layer rolls it there).
+        hand_ob.parent = gp_
+        hand_ob.matrix_parent_inverse = (Matrix.Translation(down * (GRIP * k)) @ Euler((bend, 0, 0)).to_matrix().to_4x4()).inverted()
+        hand_ob.location = (0, 0, 0)
+        hand_ob.data.materials.append(None)
+        hand_ob.material_slots[0].link = "OBJECT"
+        hand_ob.material_slots[0].material = hand_m
         hp = empty(f"{cid}_hip{side}", (sx * 0.09 * k, 0, 0.95 * k), hips)
         kn = empty(f"{cid}_knee{side}", (sx * 0.09 * k, 0, 0.5 * k), hp)
-        parts.update({f"shoulder{side}": sh, f"elbow{side}": el, f"hip{side}": hp, f"knee{side}": kn})
+        parts.update({f"shoulder{side}": sh, f"elbow{side}": el, f"hip{side}": hp, f"knee{side}": kn, f"grip{side}": gp_})
     parts.update(height=h, k=k, idx=idx, id=cid, mask=MASK_PALETTE[idx % len(MASK_PALETTE)], rigid=True,
                  meshes=[o for o in bpy.data.objects if o.type == "MESH" and o.name.startswith(f"{cid}_")])
+    for o in parts["meshes"]:  # a printed pattern is in metres on each piece
+        o["cloth_scale"] = tuple(o.scale)
+        o["cloth_round"] = 1.0 if o.data.name.startswith(("unit_cylinder", "unit_sphere", "unit_dome", "unit_cone")) else 0.0
     CHARS[cid] = parts
     return parts
 
@@ -1481,6 +2021,139 @@ def char_head(cid):
 
 
 # ─────────────────────────────────────────────────────────── actions ──
+
+# HOT RE-ANIMATION (live; user, 21/12/2026: "todo en blender en caliente, 0
+# reconstrucciones"). Here the world is built and nothing is animated yet:
+# what it is right now is kept (every object's keys, transform and parent,
+# and the script's own state), so an edit of the actions / timing restores
+# it and runs only the animation again in THIS Blender (_hot_anim), instead
+# of building the whole world anew.
+
+
+def _snap_copy(v, depth=5):
+    # mathutils values change in place (v += w): a kept one must be its own.
+    if isinstance(v, (Vector, Euler, Matrix, Quaternion)):
+        return v.copy()
+    if depth <= 0:
+        return v
+    if isinstance(v, tuple):
+        return tuple(_snap_copy(x_, depth - 1) for x_ in v)
+    if isinstance(v, dict):
+        return {k_: _snap_copy(x_, depth - 1) for k_, x_ in v.items()}
+    if isinstance(v, list):
+        return [_snap_copy(x_, depth - 1) for x_ in v]
+    if isinstance(v, set):
+        return set(v)
+    return v
+
+
+def _act_copy(id_):
+    ad_ = getattr(id_, "animation_data", None)
+    if ad_ is None or ad_.action is None:
+        return None
+    a_ = ad_.action.copy()
+    a_.use_fake_user = True
+    a_["koi_snap"] = 1
+    return a_
+
+
+def _anim_snapshot():
+    # loc / rot / scale as they are (a matrix would fold a turn past 180°
+    # back into ±180°, and the turns keyed after it would come out another way).
+    objs = [(ob, _act_copy(ob), (ob.location.copy(), ob.rotation_euler.copy(), ob.rotation_quaternion.copy(),
+                                 ob.rotation_axis_angle[:], ob.scale.copy()), ob.parent, ob.parent_type, ob.parent_bone,
+             ob.matrix_parent_inverse.copy(), ob.rotation_mode, ob.hide_viewport, ob.hide_render)
+            for ob in bpy.data.objects]
+    others = [(id_, _act_copy(id_)) for coll_ in (bpy.data.shape_keys, bpy.data.materials, bpy.data.lights,
+                                                  bpy.data.cameras, bpy.data.worlds) for id_ in coll_]
+    py = {k_: _snap_copy(v_) for k_, v_ in globals().items()
+          if not k_.startswith("__") and k_ not in ("S", "args") and isinstance(v_, (dict, list, set))}
+    return {"objs": objs, "others": others, "py": py, "names": {o_.name for o_ in bpy.data.objects},
+            "frame": scn.frame_current}
+
+
+def _put_action(id_, snap_act):
+    ad_ = id_.animation_data
+    cur = ad_.action if ad_ is not None else None
+    if snap_act is None:
+        if ad_ is not None:
+            id_.animation_data_clear()
+    else:
+        new_ = snap_act.copy()
+        new_.use_fake_user = False
+        if "koi_snap" in new_:
+            del new_["koi_snap"]
+        if ad_ is None:
+            ad_ = id_.animation_data_create()
+        ad_.action = new_
+        try:
+            if getattr(ad_, "action_slot", 1) is None and len(new_.slots):
+                ad_.action_slot = new_.slots[0]
+        except Exception:
+            pass
+    if cur is not None and cur.users == 0:
+        bpy.data.actions.remove(cur)
+
+
+def _anim_restore(snap, only=None, chars=None):
+    """Back to the world before anything moved: every object, or ONLY those
+    (with the data and materials they use); the script's state too, with
+    CHARS entries only for CHARS (the others keep what they have)."""
+    # The clock where it was (moving it here would evaluate the old keys).
+    scn.frame_current = snap["frame"]
+    ids_ = None
+    if only is not None:
+        ids_ = set()
+        for o_ in only:
+            if getattr(o_, "data", None) is not None:
+                ids_.add(o_.data)
+                if getattr(o_.data, "shape_keys", None) is not None:
+                    ids_.add(o_.data.shape_keys)
+            for sl_ in getattr(o_, "material_slots", []):
+                if sl_.material is not None:
+                    ids_.add(sl_.material)
+    for (ob, act, mb, par, ptype, pbone, mpi, rm, hv, hr) in snap["objs"]:
+        try:
+            ob.name
+        except ReferenceError:
+            continue
+        if only is not None and ob not in only:
+            continue
+        _put_action(ob, act)
+        if ob.parent != par:
+            ob.parent = par
+        if ob.parent_type != ptype:
+            ob.parent_type = ptype
+        if ob.parent_bone != pbone:
+            ob.parent_bone = pbone
+        ob.matrix_parent_inverse = mpi
+        ob.rotation_mode = rm
+        ob.location, ob.rotation_euler, ob.rotation_quaternion, ob.rotation_axis_angle, ob.scale = mb
+        ob.hide_viewport = hv
+        ob.hide_render = hr
+    for (id_, act) in snap["others"]:
+        try:
+            id_.name
+        except ReferenceError:
+            continue
+        if ids_ is not None and id_ not in ids_:
+            continue
+        _put_action(id_, act)
+    for k_, v_ in snap["py"].items():
+        if k_ == "CHARS" and chars is not None:
+            for cid_ in chars:
+                if cid_ in v_:
+                    CHARS[cid_] = _snap_copy(v_[cid_])
+            continue
+        globals()[k_] = _snap_copy(v_)
+
+
+if args.live and not globals().get("_HOT_ANIM"):
+    _ANIM_SNAP = _anim_snapshot()
+# A hot re-animation of SOME characters: the per-character passes skip the
+# others (their keys stand as they are). None = everyone (a build).
+if "_HOT_ONLY" not in globals():
+    _HOT_ONLY = None
 
 
 def resolve_point(t, default=None):
@@ -1862,6 +2535,8 @@ def _prop_track(pid):
 # Per-character state machine baked as keyframes, sorted by start time.
 for i, c in enumerate(S.get("characters") or []):
     cid = c.get("id") or f"char{i}"
+    if _HOT_ONLY is not None and cid not in _HOT_ONLY:
+        continue
     ch = CHARS[cid]
     root, hips = ch["root"], ch["hips"]
     root.rotation_euler = (0, 0, initial_facing(c))
@@ -2260,6 +2935,61 @@ HAND_AT = {  # hand targets in the character's own frame (faces +y), metres for 
 ARM = {"L1": 0.34, "L2": 0.34}
 
 
+_EULER = {"XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"}
+_FMAP = {}
+
+
+def _fmap(ob, cache=True):
+    if cache and ob.name in _FMAP:
+        return _FMAP[ob.name]
+    m = {(fc.data_path, fc.array_index): fc for fc in fcurves_of(ob)
+         if fc.data_path in ("location", "rotation_euler", "scale")}
+    if cache:
+        _FMAP[ob.name] = m
+    return m
+
+
+def _chan_at(ob, path, fr, cache=True):
+    v = list(getattr(ob, path))
+    for (p_, i_), fc in _fmap(ob, cache).items():
+        if p_ == path and i_ < len(v):
+            v[i_] = fc.evaluate(fr)
+    return v
+
+
+def _mw_at(ob, fr, cache=True):
+    m = Matrix.LocRotScale(Vector(_chan_at(ob, "location", fr, cache)),
+                           Euler(_chan_at(ob, "rotation_euler", fr, cache), ob.rotation_mode),
+                           Vector(_chan_at(ob, "scale", fr, cache)))
+    if ob.parent is not None:
+        m = _mw_at(ob.parent, fr, cache) @ ob.matrix_parent_inverse @ m
+    return m
+
+
+def _plain_chain(ob):
+    while ob is not None:
+        ad = ob.animation_data
+        if ob.constraints or ob.rotation_mode not in _EULER or ob.parent_type != "OBJECT" \
+                or (ad is not None and (len(ad.drivers) or len(ad.nla_tracks))) or any(abs(x) > 1e-9 for x in ob.delta_location) \
+                or any(abs(x) > 1e-9 for x in ob.delta_rotation_euler) or any(abs(x - 1) > 1e-9 for x in ob.delta_scale):
+            return False
+        ob = ob.parent
+    return True
+
+
+def _hand_at(ch, side, fr):
+    fa_ = bpy.data.objects.get(f"{ch['id']}_forearm{side}")
+    if fa_ is None:
+        return _mw_at(ch[f"elbow{side}"], fr).translation.copy()
+    return _mw_at(fa_, fr) @ Vector((0, 0, -0.5))
+
+
+def _fast_pose(ch):
+    """A figure whose arms and root can be posed from their keys alone."""
+    return all(_plain_chain(ch[k_]) for k_ in ("root", "shoulderL", "shoulderR", "elbowL", "elbowR") if ch.get(k_) is not None) \
+        and not os.environ.get("KOI_HOLD_SLOW")
+
+
 def _hand_world(ch, side):
     fa = bpy.data.objects.get(f"{ch['id']}_forearm{side}")
     if fa is None:
@@ -2267,15 +2997,20 @@ def _hand_world(ch, side):
     return fa.matrix_world @ Vector((0, 0, -0.5))
 
 
-def _arm_ik(ch, side, target_world, frame):
+def _arm_ik(ch, side, target_world, frame, evaluated=False):
     """Pose shoulder (x, y) + elbow (x) so the hand lands on target_world.
     A toy figure's arm (rigid, bent at the elbow) only swings forwards /
     backwards at the shoulder: it turns so the hand comes as near the target
     as that swing allows."""
+    fast = _fast_pose(ch)
     if ch.get("rigid"):
-        scn.frame_set(frame)
         sh = ch[f"shoulder{side}"]
-        T = sh.parent.matrix_world.to_3x3().inverted() @ (Vector(target_world) - sh.matrix_world.translation)
+        if fast:
+            T = _mw_at(sh.parent, frame, False).to_3x3().inverted() @ (Vector(target_world) - _mw_at(sh, frame, False).translation)
+        else:
+            if not evaluated:  # the caller just evaluated this frame
+                scn.frame_set(frame)
+            T = sh.parent.matrix_world.to_3x3().inverted() @ (Vector(target_world) - sh.matrix_world.translation)
         b = math.radians(ARM_BEND)
         a = math.atan2(T.z, T.y) - math.atan2(-(TOY_UPPER + TOY_FORE * math.cos(b)), TOY_FORE * math.sin(b))
         a = (a + math.pi) % (2 * math.pi) - math.pi
@@ -2284,12 +3019,17 @@ def _arm_ik(ch, side, target_world, frame):
         key(sh, "rotation_euler", frame)
         key(ch[f"elbow{side}"], "rotation_euler", frame)
         return
-    scn.frame_set(frame)
+    if not evaluated and not fast:  # the caller just evaluated this frame
+        scn.frame_set(frame)
     k = ch["k"]
     L1, L2 = ARM["L1"] * k, ARM["L2"] * k
     sh, el = ch[f"shoulder{side}"], ch[f"elbow{side}"]
-    S = sh.matrix_world.translation
-    parent_rot = sh.parent.matrix_world.to_3x3().inverted() if sh.parent else Matrix.Identity(3)
+    if fast:
+        S = _mw_at(sh, frame, False).translation
+        parent_rot = _mw_at(sh.parent, frame, False).to_3x3().inverted() if sh.parent else Matrix.Identity(3)
+    else:
+        S = sh.matrix_world.translation
+        parent_rot = sh.parent.matrix_world.to_3x3().inverted() if sh.parent else Matrix.Identity(3)
     T = parent_rot @ (Vector(target_world) - S)
     d = max(0.05, min(L1 + L2 - 1e-3, T.length))
     theta = math.pi - math.acos(max(-1.0, min(1.0, (L1 * L1 + L2 * L2 - d * d) / (2 * L1 * L2))))
@@ -2322,22 +3062,78 @@ def _rest_arm(ch, side, frame):
     key(ch[f"elbow{side}"], "rotation_euler", frame)
 
 
-def _local_to_world(ch, p, frame):
-    scn.frame_set(frame)
+def _local_to_world(ch, p, frame, evaluated=False):
     k = ch["k"]
+    if _fast_pose(ch):
+        return _mw_at(ch["root"], frame, False) @ Vector((p[0] * k, p[1] * k, p[2] * k))
+    if not evaluated:  # the caller just evaluated this frame
+        scn.frame_set(frame)
     return ch["root"].matrix_world @ Vector((p[0] * k, p[1] * k, p[2] * k))
 
 
-def _hand_target(ch, at, side, frame):
+def _hand_target(ch, at, side, frame, evaluated=False):
     if isinstance(at, (list, tuple)) and len(at) == 3 and not isinstance(at[0], str):
-        return _local_to_world(ch, at, frame)
+        return _local_to_world(ch, at, frame, evaluated)
     base = HAND_AT.get(str(at or "chest"), HAND_AT["chest"])
     x = base[0] + (0.09 if side == "R" else -0.09)  # two hands side by side
-    return _local_to_world(ch, (x, base[1], base[2]), frame)
+    return _local_to_world(ch, (x, base[1], base[2]), frame, evaluated)
 
 
 HOLDS = []  # (prop root, character, sides, from frame, to frame, at)
+HOLD_TURN = {}  # (prop name, from frame) -> (turn deg, tilt deg) of a hold
+
+
+def _hold_turn(a):
+    """(turn, tilt) of a hold. "rotation": [x, y, z] degrees is read the same
+    way, relative to the holder: z = turn, x = tilt (an agent reaches for
+    rotation first; ignoring it left a phone showing its back)."""
+    turn, tilt = a.get("turn"), a.get("tilt")
+    r = a.get("rotation")
+    if isinstance(r, (int, float)):
+        r = [0, 0, r]
+    if isinstance(r, (list, tuple)) and len(r) >= 3:
+        if turn is None:
+            turn = float(r[2])
+        if tilt is None and r[0]:
+            tilt = float(r[0])
+    return (turn, tilt)
 _ramp = max(2, int(0.3 * FPS))
+
+
+def _hold_ends(a, f0):
+    """Where a hold with no endMs really ends. A scene3d is a whole sequence
+    (a minute or more), so "until the end" would be held through every later
+    scene: it ends when the thing changes hands (put, drop, give, grab, a
+    hold by someone else). Returns (prop end, arm end): the arms stop
+    re-solving where the same person's next open hold of it takes over."""
+    end = scn.frame_end
+    arm_end = end
+    pid, who = a.get("prop"), a.get("character")
+    if not pid:
+        return end, end
+    for b in acts:
+        if b is a or b.get("prop") != pid:
+            continue
+        s = ms_to_frame(b.get("startMs"))
+        if s <= f0:
+            continue
+        t = (b.get("type") or "").lower()
+        if t == "give":
+            end = min(end, max(s + 1, ms_to_frame(b.get("endMs") or (int(b.get("startMs") or 0) + 1000))))
+        elif t in ("put", "drop", "grab", "kick") or (t in ("hold", "carry") and b.get("character") != who):
+            end = min(end, s)
+        elif t in ("hold", "carry") and not b.get("endMs"):
+            arm_end = min(arm_end, s)
+    return end, min(end, arm_end)
+
+
+def _take_over(prop, f, until):
+    """A new hold of [prop] from frame f to [until] that covers the rest of
+    an earlier one ends that one at f (no frame is baked twice)."""
+    HOLDS[:] = [(p, c, s_, a_, (min(b_, f) if p == prop and a_ < f <= b_ <= until else b_), at_)
+                for (p, c, s_, a_, b_, at_) in HOLDS]
+
+
 for a in acts:
     typ = (a.get("type") or "").lower()
     if typ not in ("hold", "grab", "give", "put", "drop", "kick", "carry"):
@@ -2352,24 +3148,49 @@ for a in acts:
     prop = bpy.data.objects.get(f"prop_{a.get('prop')}") if a.get("prop") else None
     # Freeze every arm/leg where it is at the start of this beat, so the
     # new pose blends from THAT and not from some far-away earlier key.
-    scn.frame_set(f0)
-    for who in [ch] + ([CHARS[a["to"]]] if typ == "give" and CHARS.get(a.get("to")) else []):
-        for part in ("shoulderL", "shoulderR", "elbowL", "elbowR", "hipL", "hipR", "kneeL", "kneeR"):
-            key(who[part], "rotation_euler", f0)
+    # Read from the keys when the figures (and the prop) are plain parented
+    # parts: evaluating the whole world here cost ~20 ms an action.
+    whos_ = [ch] + ([CHARS[a["to"]]] if typ == "give" and CHARS.get(a.get("to")) else [])
+    _FREEZE = ("shoulderL", "shoulderR", "elbowL", "elbowR", "hipL", "hipR", "kneeL", "kneeR")
+    if all(_fast_pose(w_) and all(_plain_chain(w_[p_]) for p_ in _FREEZE) for w_ in whos_) \
+            and (prop is None or _plain_chain(prop)):
+        for who in whos_:
+            for part in _FREEZE:
+                who[part].rotation_euler = _chan_at(who[part], "rotation_euler", f0, False)
+                key(who[part], "rotation_euler", f0)
+        if prop is not None:
+            # As the evaluated frame left it (put / kick key it from here).
+            prop.location = _chan_at(prop, "location", f0, False)
+            prop.rotation_euler = _chan_at(prop, "rotation_euler", f0, False)
+            prop.scale = _chan_at(prop, "scale", f0, False)
+    else:
+        scn.frame_set(f0)
+        for who in whos_:
+            for part in _FREEZE:
+                key(who[part], "rotation_euler", f0)
     if typ in ("hold", "carry"):
-        end = ms_to_frame(a["endMs"]) if a.get("endMs") else scn.frame_end
+        if a.get("endMs"):
+            end = arm_end = ms_to_frame(a["endMs"])
+        else:
+            end, arm_end = _hold_ends(a, f0)
         for sd in sides:
             _rest_arm(ch, sd, f0)
             _arm_ik(ch, sd, _hand_target(ch, a.get("at"), sd, f0 + _ramp), f0 + _ramp)
-            # Re-solve along the hold so the hands follow the body (walks, turns).
-            fr = f0 + _ramp + max(4, FPS // 2)
-            while fr < end:
-                _arm_ik(ch, sd, _hand_target(ch, a.get("at"), sd, fr), fr)
-                fr += max(4, FPS // 2)
-            if a.get("endMs"):
+        # Re-solve along the hold so the hands follow the body (walks, turns):
+        # one evaluation of the frame serves both hands (an arm's keys move
+        # neither the body nor the other arm).
+        fr = f0 + _ramp + max(4, FPS // 2)
+        while fr < arm_end:
+            for i, sd in enumerate(sides):
+                _arm_ik(ch, sd, _hand_target(ch, a.get("at"), sd, fr, evaluated=i > 0), fr, evaluated=True)
+            fr += max(4, FPS // 2)
+        if a.get("endMs"):
+            for sd in sides:
                 _rest_arm(ch, sd, end + _ramp)
         if prop:
+            _take_over(prop, f0 + _ramp, end)
             HOLDS.append((prop, ch, sides, f0 + _ramp, end, a.get("at")))
+            HOLD_TURN[(prop.name, f0 + _ramp)] = _hold_turn(a)
     elif typ == "grab" and prop:
         # As a person really takes it: a small thing in one hand (both only
         # for something big or when the action says so), and a thing below
@@ -2393,7 +3214,9 @@ for a in acts:
             if not low:
                 _rest_arm(ch, sd, f0)
             _arm_ik(ch, sd, grip, f1)
+        _take_over(prop, f1, scn.frame_end)
         HOLDS.append((prop, ch, sides, f1, scn.frame_end, a.get("at") or "chest"))
+        HOLD_TURN[(prop.name, f1)] = _hold_turn(a)
         carried = f1 + _ramp
         if low:
             up = max(2, int(round(_pose_seconds("crouching", "standing") * FPS)))
@@ -2427,6 +3250,10 @@ for a in acts:
             prop.keyframe_insert("location", frame=f0)
             prop.location = dest
             prop.keyframe_insert("location", frame=f1)
+        if a.get("rotation") is not None and prop.parent is None:
+            # How it is left lying (degrees).
+            prop.rotation_euler = _rot3(a.get("rotation"))
+            prop.keyframe_insert("rotation_euler", frame=f1)
     elif typ == "kick":
         # No leg swing (the video model performs the kick): only the ball flies.
         mid = (f0 + f1) // 2
@@ -2437,41 +3264,246 @@ for a in acts:
                 prop.location = dest
                 prop.keyframe_insert("location", frame=f1)
 
-for ch in CHARS.values():
+for cid_, ch in CHARS.items():
+    if _HOT_ONLY is not None and cid_ not in _HOT_ONLY:
+        continue
     for part in ("root", "hips") + JOINTS:
         set_key_interp(ch[part], "BEZIER")
 
 # Held props ride the hands (baked every frame of each hold). Taken from
 # where it lies: when the hand is not exactly on it at that frame, the
 # object travels into the hand over a moment, never jumps there.
-for prop, ch, sides, fa, fb, _at in HOLDS:
-    if fb <= fa:
+# ONE pass over the frames for every hold: each frame_set evaluates the
+# whole world (a sequence holds every place), so a frame is evaluated once,
+# never once per hold. Holds are applied in list order (a later one wins).
+def _prop_box(root):
+    """The box round a prop's meshes in its own frame (its scale not
+    applied): (centre, size)."""
+    lo_, hi_ = Vector((1e9, 1e9, 1e9)), Vector((-1e9, -1e9, -1e9))
+    def walk(o_, m_):
+        for c_ in o_.children:
+            mc_ = m_ @ c_.matrix_parent_inverse @ c_.matrix_basis
+            if c_.type == "MESH":
+                for co_ in c_.bound_box:
+                    v_ = mc_ @ Vector(co_)
+                    for i_ in range(3):
+                        lo_[i_], hi_[i_] = min(lo_[i_], v_[i_]), max(hi_[i_], v_[i_])
+            walk(c_, mc_)
+    walk(root, Matrix.Identity(4))
+    if root.type == "MESH":
+        for co_ in root.bound_box:
+            for i_ in range(3):
+                lo_[i_], hi_[i_] = min(lo_[i_], co_[i_]), max(hi_[i_], co_[i_])
+    if lo_.x > hi_.x:
+        return None
+    return (lo_ + hi_) / 2, hi_ - lo_
+
+
+def _wrist(bend, roll):
+    """A toy hand's grip rotation: the forearm's bend, then a ROLL about the
+    forearm itself (the grip's own z): the hand turns on itself, on the arm."""
+    return (Matrix.Rotation(bend, 3, "X") @ Matrix.Rotation(roll, 3, "Z")).to_euler("XYZ")
+
+
+def _thru_info(prop, force=False):
+    """(its centre, its long axis, half its length) for holding PROP through
+    a toy hand's hole; None when it is not long (unless FORCE)."""
+    b_ = _prop_box(prop)
+    if b_ is None:
+        return None
+    ctr_, ext_ = b_
+    sc_ = [ext_[i] * abs(prop.scale[i]) for i in range(3)]
+    li_ = max(range(3), key=lambda i: sc_[i])
+    rest_ = sorted(sc_[i] for i in range(3) if i != li_)[-1]
+    if sc_[li_] < 1.8 * rest_ and not force:
+        return None
+    return ctr_, li_, ext_[li_] / 2
+
+
+def _through(prop, sides, ch):
+    """A long thing held in ONE toy hand passes through the hand's hole
+    (user, 22/12/2026: what they hold sits in the hollow of the hand, like a
+    construction-toy figure); None for anything else (held as before)."""
+    if len(sides) != 1 or not ch.get("rigid") or bpy.data.objects.get(f"{ch['id']}_grip{sides[0]}") is None:
+        return None
+    return _thru_info(prop)
+
+
+def _rim_info(prop, sides, ch):
+    """A wide thing (a plate, a stack of plates, a tray) held in ONE toy
+    hand: its edge sits IN the hand's hole and it reaches out in front, like
+    a construction-toy waiter (user, 22/12/2026). Half its width; None when
+    it is long (held through the hole) or not held in one toy hand."""
+    if len(sides) != 1 or not ch.get("rigid") or bpy.data.objects.get(f"{ch['id']}_grip{sides[0]}") is None:
+        return None
+    if _thru_info(prop) is not None:
+        return None
+    b_ = _prop_box(prop)
+    if b_ is None:
+        return None
+    ext_ = b_[1]
+    return max(ext_.x * abs(prop.scale.x), ext_.y * abs(prop.scale.y)) / 2
+
+
+def _rim_centre(grip_t, hips_m, half):
+    """Where a wide thing held by its edge has its centre: in front of the
+    hand by its half width (its edge in the hole)."""
+    f_ = hips_m.to_3x3() @ Vector((0, 1, 0))
+    f_.z = 0
+    f_ = f_.normalized() if f_.length > 1e-6 else Vector((0, 1, 0))
+    return grip_t + f_ * max(0.0, half - 0.012)
+
+
+def _lego_pose(prop, gm, info):
+    """Where PROP goes (world location, rotation) held through the hole of
+    the hand whose grip is at GM: its long axis the way the hole runs (its
+    far end up), held towards its lower end."""
+    ctr_, li_, half_ = info
+    ax_ = (gm.to_3x3() @ Vector((0, -1, 0))).normalized()
+    if ax_.z < 0:
+        ax_ = -ax_
+    q_ = ax_.to_track_quat("XYZ"[li_], "Y" if li_ == 2 else "Z")
+    off_ = ctr_.copy()
+    off_[li_] -= half_ * 0.4
+    off_ = Vector((off_.x * prop.scale.x, off_.y * prop.scale.y, off_.z * prop.scale.z))
+    return gm.translation - q_.to_matrix() @ off_, q_
+
+
+_HB = [dict(prop=p, ch=c, sides=s_, fa=a_, fb=b_, was=None, into=None, turn=HOLD_TURN.get((p.name, a_), (None, None)),
+            rot0=None, rel=None, lastz=None, thru=_through(p, s_, c), rim=_rim_info(p, s_, c))
+       for (p, c, s_, a_, b_, _at) in HOLDS if b_ > a_]
+
+
+def _yaw(ch):
+    """Which way a figure faces (rad about z; 0 = +y)."""
+    f_ = ch["hips"].matrix_world.to_3x3() @ Vector((0, 1, 0))
+    return math.atan2(-f_.x, f_.y)
+_hb_lo = min((max(1, h["fa"] - 1) for h in _HB), default=0)
+_hb_hi = max((h["fb"] for h in _HB), default=-1)
+
+
+def _hb_wants(h, fr):
+    """Every frame of the move into the hand, then every 4th frame (linear
+    keys in between: the arms themselves are keyed every half second, so
+    the hand moves smoothly and a quarter of the evaluations follow it)."""
+    if fr == max(1, h["fa"] - 1) and h["was"] is None:
+        return True
+    if not (h["fa"] <= fr <= h["fb"]):
+        return False
+    # On the same frames for every hold (fr % 4, not counted from each
+    # hold's start): together they would otherwise touch every frame.
+    return fr == h["fb"] or fr - h["fa"] <= _ramp + 1 or fr % 4 == 0
+
+
+# Where a hand is at a frame, worked out from the figure's OWN keys up its
+# parent chain, never by evaluating the whole world (frame_set): a
+# sequence's world is thousands of objects, ~15 ms a frame, and the holds
+# of a long scene asked for hundreds of frames (7 of a 13 s build). A
+# figure is plain parented parts with keyed loc / rot / scale; anything else
+# (a constraint, a driver, quaternions) falls back to frame_set.
+for h in _HB:
+    ch_ = h["ch"]
+    parts_ = [bpy.data.objects.get(f"{ch_['id']}_forearm{sd}") or ch_[f"elbow{sd}"] for sd in h["sides"]] + [ch_["hips"]]
+    h["fast"] = all(_plain_chain(o_) for o_ in parts_) and (h["prop"].parent is None or _plain_chain(h["prop"].parent)) \
+        and not os.environ.get("KOI_HOLD_SLOW")
+
+for fr in range(_hb_lo, _hb_hi + 1):
+    wants = [h for h in _HB if _hb_wants(h, fr)]
+    if not wants:
         continue
-    scn.frame_set(max(1, fa - 1))
-    was = prop.matrix_world.translation.copy() if prop.parent is None else prop.location.copy()
-    prop.keyframe_insert("location", frame=max(1, fa - 1))
-    hgt = (prop.get("h") or 0.2)
-    into = None
-    for fr in range(fa, fb + 1):
+    slow = any(not h["fast"] for h in wants)
+    if slow:
         scn.frame_set(fr)
-        pts = [_hand_world(ch, sd) for sd in sides]
+    keyed = set()
+    for h in _HB:
+        prop, ch, sides, fa = h["prop"], h["ch"], h["sides"], h["fa"]
+        fast = h["fast"] and not slow
+        if fr == max(1, fa - 1) and h["was"] is None:
+            # Taken from where it lies right now (or where an earlier hold
+            # just put it in this same frame).
+            if prop.parent is not None or prop.name in keyed:
+                h["was"] = Vector(_chan_at(prop, "location", fr, False)) if fast and prop.name not in keyed \
+                    else prop.location.copy()
+            else:
+                h["was"] = _mw_at(prop, fr, False).translation.copy() if fast else prop.matrix_world.translation.copy()
+            prop.location = h["was"]
+            prop.keyframe_insert("location", frame=fr)
+            if prop.parent is None:
+                h["rot0"] = Euler(_chan_at(prop, "rotation_euler", fr, False)) if fast else prop.rotation_euler.copy()
+                prop.rotation_euler = h["rot0"]
+                prop.keyframe_insert("rotation_euler", frame=fr)
+        if not _hb_wants(h, fr):
+            continue
+        if h["was"] is None:
+            h["was"] = Vector(_chan_at(prop, "location", fr, False)) if fast and prop.name not in keyed \
+                else prop.location.copy()
+        was = h["was"]
+        hgt = (prop.get("h") or 0.2)
+        pts = [_hand_at(ch, sd, fr) if fast else _hand_world(ch, sd) for sd in sides]
         c = sum(pts, Vector((0, 0, 0))) / len(pts)
+        hips_m = _mw_at(ch["hips"], fr) if fast else ch["hips"].matrix_world
         if ch.get("rigid") and len(pts) > 1:
             # Carried in both hands: in front of the body, never inside it.
-            fwd = (ch["hips"].matrix_world.to_3x3() @ Vector((0, 1, 0))).normalized()
-            ahead = (c - ch["hips"].matrix_world.translation).dot(fwd)
+            fwd = (hips_m.to_3x3() @ Vector((0, 1, 0))).normalized()
+            ahead = (c - hips_m.translation).dot(fwd)
             need = 0.11 * ch["k"] + max(prop.dimensions) * 0.4
             if ahead < need:
                 c = c + fwd * (need - ahead)
+        if h["thru"] is not None and prop.parent is None:
+            # Through the hole, its long axis the way the hole runs (its
+            # far end up), held towards its lower end.
+            gp_ = bpy.data.objects.get(f"{ch['id']}_grip{sides[0]}")
+            gm_ = _mw_at(gp_, fr) if fast else gp_.matrix_world
+            goal, q_ = _lego_pose(prop, gm_, h["thru"])
+            if h["into"] is None:
+                h["into"] = max(1, _ramp) if (goal - was).length > 0.05 else 0
+            into = h["into"]
+            u = (fr - fa + 1) / into if into else 1.0
+            w = 1.0 if u >= 1 else u * u * (3 - 2 * u)
+            prop.location = was.lerp(goal, w)
+            prop.keyframe_insert("location", frame=fr)
+            r0 = h["rot0"] if h["rot0"] is not None else prop.rotation_euler.copy()
+            h["rot0"] = r0
+            prev_ = h["lastz"] if h["lastz"] is not None else r0
+            e_ = r0.to_quaternion().slerp(q_, w).to_euler("XYZ", prev_)
+            h["lastz"] = e_
+            prop.rotation_euler = e_
+            prop.keyframe_insert("rotation_euler", frame=fr)
+            keyed.add(prop.name)
+            continue
+        if h.get("rim") is not None:
+            gp_ = bpy.data.objects.get(f"{ch['id']}_grip{sides[0]}")
+            c = _rim_centre(_mw_at(gp_, fr).translation if fast else gp_.matrix_world.translation, hips_m, h["rim"])
         # The prop's origin is its base: lift it so its centre sits in the hands.
         goal = c - Vector((0, 0, hgt / 2))
-        if into is None:
-            into = max(1, _ramp) if (goal - was).length > 0.05 else 0
+        if h["into"] is None:
+            h["into"] = max(1, _ramp) if (goal - was).length > 0.05 else 0
+        into = h["into"]
         u = (fr - fa + 1) / into if into else 1.0
         w = 1.0 if u >= 1 else u * u * (3 - 2 * u)
         prop.location = was.lerp(goal, w)
         prop.keyframe_insert("location", frame=fr)
-    set_key_interp(prop, "LINEAR")
+        # It turns WITH the hands that hold it: kept at the angle it had
+        # to the holder when taken (or the hold's "turn" from the holder's
+        # facing, and its "tilt"), never left facing where it lay.
+        if prop.parent is None:
+            r0 = h["rot0"] if h["rot0"] is not None else prop.rotation_euler.copy()
+            h["rot0"] = r0
+            turn, tilt = h["turn"]
+            f_ = hips_m.to_3x3() @ Vector((0, 1, 0))
+            yw = math.atan2(-f_.x, f_.y)
+            if h["rel"] is None:
+                h["rel"] = math.radians(float(turn)) if turn is not None else r0.z - yw
+            z = yw + h["rel"]
+            ref = h["lastz"] if h["lastz"] is not None else r0.z
+            z = ref + (z - ref + math.pi) % (2 * math.pi) - math.pi  # no spin round
+            h["lastz"] = z
+            x = math.radians(float(tilt)) if tilt is not None else r0.x
+            prop.rotation_euler = (r0.x + (x - r0.x) * w, r0.y, r0.z + (z - r0.z) * w)
+            prop.keyframe_insert("rotation_euler", frame=fr)
+        keyed.add(prop.name)
+for _p in {h["prop"].name: h["prop"] for h in _HB}.values():
+    set_key_interp(_p, "LINEAR")
 
 # ───────────────────────────────────────────────────────── vehicles ──
 # "drive": a prop travels to "to" over [startMs, endMs], nose first (heading
@@ -2703,7 +3735,9 @@ def _clear_view(pos, aim, C=None):
         who = _char_of(ob)
         # A character in front of the subject blocks it too — unless it is
         # the shoulder we shoot over or a foreground the shot asks for.
-        allowed = set(((C or {}).get("foreground") or [])) | {(C or {}).get("ots"), (C or {}).get("subject")}
+        _subj = (C or {}).get("subject")
+        # subject may be one id or a list of ids (a two-shot): all are allowed.
+        allowed = set(((C or {}).get("foreground") or [])) | {(C or {}).get("ots")} | set(_subj if isinstance(_subj, list) else [_subj])
         if who is not None and who in allowed:
             pass
         elif not ob.name.startswith("wall_") and ob.name not in ("floor", "ceiling", "backdrop"):
@@ -2772,9 +3806,18 @@ def explicit_or_framed(C, at_frame):
     if C.get("position") is not None:
         FRAMING["lens"] = float(C.get("lens") or 35)
         pos = v3(C["position"], 1.6)
-        aim = resolve_point(C.get("target"), None)
-        if isinstance(C.get("target"), str) and C.get("target") in CHARS:
-            aim = char_head(C["target"])
+        tg = C.get("target")
+        tob = bpy.data.objects.get(f"prop_{tg}") if isinstance(tg, str) else None
+        if isinstance(tg, str) and (tg in CHARS or tg.startswith("char:") or tob is not None):
+            # Someone / something that moves is aimed at where it is WHEN the
+            # shot starts (it was read wherever the build last left the clock:
+            # the end of the scene, or the stage's playhead).
+            scn.frame_set(at_frame)
+        aim = resolve_point(tg, None)
+        if tob is not None and tg not in CHARS:
+            aim = tob.matrix_world.translation.copy()
+        if isinstance(tg, str) and tg in CHARS:
+            aim = char_head(tg)
         if aim is None:
             aim = pos + Vector((0, 4, 0))
         return pos, _compose(pos, aim, C)
@@ -2783,17 +3826,29 @@ def explicit_or_framed(C, at_frame):
 
 
 
-def build_camera(SHOT):
-    """One camera (+ aim target) animated for SHOT's window."""
-    cam_d = bpy.data.cameras.new(f"cam_{SHOT['id']}")
-    cam = bpy.data.objects.new(f"cam_{SHOT['id']}", cam_d)
-    link(cam)
+def build_camera(SHOT, reuse=None):
+    """One camera (+ aim target) animated for SHOT's window. REUSE: the
+    shot's (camera, aim) already in the scene, keyed again in place (live
+    edits): deleting and re-creating them made Blender rebuild the whole
+    scene graph on every step of a drag (~50 ms each, the drag stuttered)."""
+    if reuse is not None:
+        cam, tgt = reuse
+        cam_d = cam.data
+        for id_ in (cam, cam_d, tgt):
+            id_.animation_data_clear()
+        cam_d.dof.use_dof = False
+        cam_d.dof.focus_object = None
+        trk = next((c_ for c_ in cam.constraints if c_.type == "TRACK_TO"), None) or cam.constraints.new("TRACK_TO")
+    else:
+        cam_d = bpy.data.cameras.new(f"cam_{SHOT['id']}")
+        cam = bpy.data.objects.new(f"cam_{SHOT['id']}", cam_d)
+        link(cam)
+        tgt = empty(f"cam_target_{SHOT['id']}")
+        trk = cam.constraints.new("TRACK_TO")
     cam_d.sensor_fit = "HORIZONTAL"
     cam_d.sensor_width = 36.0
     cam_d.clip_start = 0.05
     cam_d.clip_end = 500
-    tgt = empty(f"cam_target_{SHOT['id']}")
-    trk = cam.constraints.new("TRACK_TO")
     trk.target = tgt
     trk.track_axis = "TRACK_NEGATIVE_Z"
     trk.up_axis = "UP_Y"
@@ -2814,9 +3869,18 @@ def build_camera(SHOT):
         w_s, w_e = int(cw[0]), int(cw[0]) + max(200, int(cw[1]))
     f_ws, f_we = ms_to_frame(w_s), ms_to_frame(w_e)
 
-    pos0, aim0 = explicit_or_framed(C, f_ws)
-    if C.get("position") is None and FRAMING.get("lens"):
-        lens = FRAMING["lens"]
+    keys_ = SHOT.get("keyframes") or C.get("keyframes")
+    if keys_ and all(isinstance(k_.get("position"), (list, tuple)) and isinstance(k_.get("target"), (list, tuple))
+                     and k_.get("lens") for k_ in keys_):
+        # Every key says where the camera is, where it looks and its lens:
+        # no framing to work out (it moved the clock to the shot's start,
+        # and the whole world was evaluated there and back on every step of
+        # a drag on the stage).
+        pos0, aim0 = v3(keys_[0]["position"], 1.6), v3(keys_[0]["target"], 1.6)
+    else:
+        pos0, aim0 = explicit_or_framed(C, f_ws)
+        if C.get("position") is None and FRAMING.get("lens"):
+            lens = FRAMING["lens"]
 
 
     # Zoom keyed by hand on the stage: lens keys of their own, apart from
@@ -2999,6 +4063,282 @@ def build_camera(SHOT):
 CAMS = {j["shot"]: build_camera(_by_id[j["shot"]]) for j in JOBS}
 scn.camera = CAMS[JOBS[0]["shot"]]
 
+
+def _key_shape():
+    """Keys of the script's dict state (and of its dict entries): what the
+    animation sections leave, so a hot re-animation tells what the later
+    sections added (kept) from what the old animation added (dropped)."""
+    out = {}
+    for k_ in (_ANIM_SNAP or {}).get("py", {}) if args.live else ():
+        v_ = globals().get(k_)
+        if isinstance(v_, dict):
+            out[k_] = (set(v_), {kk: set(vv) for kk, vv in v_.items() if isinstance(vv, dict)})
+    return out
+
+
+_A_END_KEYS = _key_shape() if args.live else {}
+
+# ───────────────────────────────────────────── one place at a time ──
+# A sequence is ONE world holding all its places, far apart. Each shot shows
+# only ITS place (set, people, objects): the others are hidden, so the file
+# reads as that one place, and the next shot in another place swaps them
+# (user, 21/12/2026: "dando la falsa sensación de que el fichero 3D solo
+# contiene ese escenario"). A place is the main set or a prop with
+# "locationId"; everything else goes to the place it stands in.
+PLACES = {}      # key -> (collection, centre xy)
+SHOT_PLACE = {}  # shot id -> key
+_PLACE_SHOWN = [None]
+# Everything a place is lit by is ITS OWN (user, 21/12/2026: "ningún escenario
+# debe compartir luz ni nada con otro; comparten el fichero solo para que
+# cambiar de escena sea rápido"): its sun, its fill, its world (sky / ambient)
+# and its scene key rig. key -> {"sun", "fill", "world", "preset", "extent"}
+PLACE_LIGHT = {}
+
+
+def _xy(v):
+    return Vector((v.x, v.y, 0.0))
+
+
+def _tree_centre(root):
+    cs = []
+    for o in [root] + list(root.children_recursive):
+        if o.type == "MESH" and not o.name.startswith("sky_dome"):
+            cs += [o.matrix_world @ Vector(c) for c in o.bound_box]
+    if not cs:
+        return _xy(root.matrix_world.translation)
+    lo = Vector((min(c.x for c in cs), min(c.y for c in cs), 0.0))
+    hi = Vector((max(c.x for c in cs), max(c.y for c in cs), 0.0))
+    return (lo + hi) / 2
+
+
+def _build_places():
+    roots = {}
+    if SET_MODEL:  # (holder, min, max)
+        roots["set"] = SET_MODEL[0]
+    for p in SETD.get("props") or []:
+        ob = bpy.data.objects.get(f"prop_{p.get('id')}")
+        if p.get("locationId") and ob is not None and ob.parent is None:
+            roots[f"prop_{p.get('id')}"] = ob
+    if len(roots) < 2:
+        return
+    bpy.context.view_layer.update()
+    centre = {k: _tree_centre(r) for k, r in roots.items()}
+    if "set" not in centre:
+        centre["set"] = Vector((0.0, 0.0, 0.0))
+
+    def nearest(v):
+        return min(centre, key=lambda k: (centre[k] - _xy(v)).length)
+
+    # Where each free thing stands: a character where it first acts, a prop
+    # where it starts, anything else where it is.
+    first = {}
+    for a in acts:
+        first.setdefault(a.get("character"), ms_to_frame(a.get("startMs")))
+        if isinstance(a.get("prop"), str):
+            first.setdefault(f"prop_{a['prop']}", ms_to_frame(a.get("startMs")))
+    keep_fr = scn.frame_current
+    owner = {}
+    for o in list(scn.collection.objects):
+        if o.parent is not None or o.name.startswith(("cam_", "shot_")) or o.type in ("CAMERA",):
+            continue
+        if o.type == "LIGHT" and o.data.type == "SUN":
+            # The scene's own sun is the main set's: other places get theirs.
+            owner[o] = "set"
+            continue
+        if o.name == "fill" and o.type == "LIGHT":
+            owner[o] = "set"
+            continue
+        k = next((k for k, r in roots.items() if r is o), None)
+        if k is None:
+            if any(o is CAMS.get(s) for s in CAMS) or o.name.startswith("cam_target_"):
+                continue
+            cid = next((c for c, ch in CHARS.items() if ch["root"] is o), None)
+            if cid is not None:
+                scn.frame_set(first.get(cid, 1))
+            else:
+                scn.frame_set(first.get(o.name, keep_fr))
+            if o.type == "MESH":
+                # Something spanning several places (the scene's own ground)
+                # is the MAIN set's: no place shares anything with another,
+                # each stands on its own set's ground.
+                cs = [o.matrix_world @ Vector(c) for c in o.bound_box]
+                lo = Vector((min(c.x for c in cs), min(c.y for c in cs), 0.0))
+                hi = Vector((max(c.x for c in cs), max(c.y for c in cs), 0.0))
+                if sum(1 for c in centre.values() if lo.x <= c.x <= hi.x and lo.y <= c.y <= hi.y) >= 2:
+                    owner[o] = "set"
+                    continue
+            k = nearest(o.matrix_world.translation)
+        owner[o] = k
+    scn.frame_set(keep_fr)
+    for k in centre:
+        co = bpy.data.collections.new(f"place_{k}")
+        scn.collection.children.link(co)
+        PLACES[k] = (co, centre[k])
+    for o, k in owner.items():
+        co = PLACES[k][0]
+        for x in [o] + list(o.children_recursive):
+            for c in list(x.users_collection):
+                c.objects.unlink(x)
+            co.objects.link(x)
+    # The main set keeps the scene's lighting; every other place gets its own
+    # from its prop's "lighting" (same form as the scene's; the scene's
+    # preset when it has none).
+    PLACE_LIGHT["set"] = {"sun": bpy.data.objects.get("sun"), "fill": bpy.data.objects.get("fill"),
+                          "world": scn.world, "preset": preset, "extent": None}
+    for p in SETD.get("props") or []:
+        k = f"prop_{p.get('id')}"
+        if k in roots:
+            PLACE_LIGHT[k] = _place_lighting(k, p.get("lighting") or L, roots[k])
+    for sh in shots:
+        t = (sh.get("camera") or {}).get("target")
+        if isinstance(t, (list, tuple)) and len(t) >= 2 and not isinstance(t[0], str):
+            pt = Vector((float(t[0]), float(t[1]), 0.0))
+        else:
+            tob = bpy.data.objects.get(f"cam_target_{sh.get('id')}")
+            cam = CAMS.get(sh.get("id"))
+            if tob is None and cam is None:
+                continue
+            scn.frame_set(ms_to_frame(int(sh.get("startMs") or 0) + int(sh.get("durationMs") or 0) // 2))
+            pt = (tob or cam).matrix_world.translation
+        SHOT_PLACE[sh.get("id")] = nearest(pt)
+    scn.frame_set(keep_fr)
+
+
+def _set_ambient(w_, amb):
+    """lighting.ambient = { color?, strength? } (or a "#hex"): the place's
+    even, shadowless fill light, exactly as asked (never dimmed after)."""
+    if not amb:
+        return
+    if isinstance(amb, str):
+        amb = {"color": amb}
+    try:
+        b_ = w_.node_tree.nodes.get("Background")
+        for l_ in list(b_.inputs["Color"].links):
+            w_.node_tree.links.remove(l_)
+        b_.inputs["Color"].default_value = hex_rgba(amb.get("color") or "#808080")
+        b_.inputs["Strength"].default_value = float(amb.get("strength") if amb.get("strength") is not None else 0.5)
+        w_["_ambient"] = True
+    except Exception as e:
+        print(f"[scene3d] ambient: {e}", file=sys.stderr)
+
+
+def _extra_lights(specs, prefix, coll=None):
+    """lighting.lights: the scene's / place's own lamps, as many as wanted."""
+    out = []
+    for i, extra in enumerate(specs or []):
+        if not isinstance(extra, dict):
+            continue
+        ld = bpy.data.lights.new(f"{prefix}{i}", (extra.get("type") or "POINT").upper())
+        ld.energy = float(extra.get("energy") or 200)
+        ld.color = hex_rgba(extra.get("color") or "#ffffff")[:3]
+        lo = bpy.data.objects.new(f"{prefix}{i}", ld)
+        if coll is not None:
+            coll.objects.link(lo)
+        else:
+            link(lo)
+        lo.location = v3(extra.get("position"), 2.5)
+        if extra.get("target") is not None:
+            t = resolve_point(extra["target"])
+            if t is not None:
+                lo.rotation_euler = (Vector(t) - lo.location).to_track_quat("-Z", "Y").to_euler()
+        out.append(lo)
+    return out
+
+
+def _place_lighting(k, Lk, root):
+    """A place's own light: a sun (and a ceiling fill indoors) in its own
+    collection, and its own world (sky colour / ambient), switched in with it."""
+    if isinstance(Lk, str):
+        Lk = {"preset": Lk}
+    pr = (Lk.get("preset") or "day").lower()
+    se_, sc_, el_, az_, wc_, ws_ = PRESETS.get(pr, PRESETS["day"])
+    if Lk.get("azimuth") is not None:
+        az_ = float(Lk["azimuth"])
+    if Lk.get("elevation") is not None:
+        el_ = float(Lk["elevation"])
+    co = PLACES[k][0]
+    sd = bpy.data.lights.new(f"sun_{k}", "SUN")
+    sd.energy = se_ * float(Lk.get("intensity") or 1.0)
+    sd.color = hex_rgba(Lk.get("color") or sc_)[:3]
+    sd.angle = math.radians(2.0 if pr != "overcast" else 25)
+    so = bpy.data.objects.new(f"sun_{k}", sd)
+    co.objects.link(so)
+    so.rotation_euler = Euler((math.radians(90 - el_), 0, math.radians(az_)))
+    w_ = bpy.data.worlds.new(f"world_{k}")
+    w_.use_nodes = True
+    b_ = w_.node_tree.nodes.get("Background")
+    b_.inputs["Color"].default_value = hex_rgba(Lk.get("sky") or wc_)
+    b_.inputs["Strength"].default_value = ws_
+    if pr in DAYLIGHT:
+        try:
+            sk = w_.node_tree.nodes.new("ShaderNodeTexSky")
+            sk.sky_type = "NISHITA"
+            sk.sun_disc = False
+            sk.sun_elevation = math.radians(max(2.0, el_))
+            sk.sun_rotation = math.radians(az_)
+            sk.dust_density = 1.5 if pr in ("golden_hour", "sunset") else 0.8
+            w_.node_tree.links.new(sk.outputs["Color"], b_.inputs["Color"])
+            b_.inputs["Strength"].default_value = {"overcast": 0.5, "golden_hour": 0.3, "sunset": 0.25}.get(pr, 0.26)
+            sd.energy = {"overcast": 0.9, "golden_hour": 3.6, "sunset": 3.0}.get(pr, 5.0) * float(Lk.get("intensity") or 1.0)
+        except Exception as e:
+            print(f"[scene3d] place sky {k}: {e}", file=sys.stderr)
+    # Its size, for a fill that covers it (indoors only).
+    cs = [x.matrix_world @ Vector(c) for x in [root] + list(root.children_recursive)
+          if x.type == "MESH" and not x.name.startswith("sky_dome") for c in x.bound_box]
+    if cs:
+        lo_ = Vector((min(c.x for c in cs), min(c.y for c in cs), min(c.z for c in cs)))
+        hi_ = Vector((max(c.x for c in cs), max(c.y for c in cs), max(c.z for c in cs)))
+    else:
+        lo_ = hi_ = root.matrix_world.translation.copy()
+    fo = None
+    if pr.startswith("interior"):
+        fd_ = bpy.data.lights.new(f"fill_{k}", "AREA")
+        fd_.energy = 120
+        fd_.size = max(2.0, min(12.0, max(hi_.x - lo_.x, hi_.y - lo_.y) * 0.6))
+        fd_.color = hex_rgba(sc_)[:3]
+        fd_.use_shadow = False
+        fo = bpy.data.objects.new(f"fill_{k}", fd_)
+        co.objects.link(fo)
+        fo.location = ((lo_.x + hi_.x) / 2, (lo_.y + hi_.y) / 2, min(hi_.z, lo_.z + 3.0) - 0.05)
+    _set_ambient(w_, Lk.get("ambient"))
+    _extra_lights(Lk.get("lights"), f"light_{k}_", co)
+    return {"sun": so, "fill": fo, "world": w_, "preset": pr, "extent": (lo_, hi_)}
+
+
+def _place_of_shot(sh):
+    """The place shot SH films (nearest place to what its camera looks at)."""
+    if not PLACES:
+        return None
+    t = (sh.get("camera") or {}).get("target")
+    if isinstance(t, (list, tuple)) and len(t) >= 2 and not isinstance(t[0], str):
+        pt = Vector((float(t[0]), float(t[1]), 0.0))
+    else:
+        ob = bpy.data.objects.get(f"cam_target_{sh.get('id')}") or CAMS.get(sh.get("id"))
+        if ob is None:
+            return None
+        keep = scn.frame_current
+        scn.frame_set(ms_to_frame(int(sh.get("startMs") or 0) + int(sh.get("durationMs") or 0) // 2))
+        pt = ob.matrix_world.translation.copy()
+        scn.frame_set(keep)
+    return min(PLACES, key=lambda k: (PLACES[k][1] - _xy(pt)).length)
+
+
+def _show_place(sid):
+    """Show only the place shot SID is filmed in (no-op when it is shown):
+    its set, people, objects, lights and its world (sky, ambient)."""
+    k = SHOT_PLACE.get(sid)
+    if k is None or k == _PLACE_SHOWN[0]:
+        return
+    _PLACE_SHOWN[0] = k
+    for k2, (co, _c) in PLACES.items():
+        co.hide_viewport = k2 != k
+        co.hide_render = k2 != k
+    w_ = (PLACE_LIGHT.get(k) or {}).get("world")
+    if w_ is not None and scn.world is not w_:
+        scn.world = w_
+
+
+
 # ───────────────────────────────────────────────────────── lighting ──
 
 L = S.get("lighting") or {}
@@ -3166,6 +4506,314 @@ for i, extra in enumerate(L.get("lights") or []):
             c.target = te
             c.track_axis = "TRACK_NEGATIVE_Z"
             c.up_axis = "UP_Y"
+if not CARD_OBJ:
+    _set_ambient(world, L.get("ambient"))
+
+# ───────────────────────────────────────────── blender layers (agent) ──
+# scene.blender = [{ id, label?, code }]: Blender Python the agent wrote,
+# SAVED in the scene and run here on EVERY build (stage, sheets, renders,
+# the video reference), after everything else so it has the last word. The
+# agent works in Blender directly and nothing it does is lost on a rebuild.
+# A layer that fails is skipped (the rest of the scene still builds) and its
+# error is written next to the snapshot for the tools to hand back.
+
+
+def _layer_ns(anchor=None):
+    # A layer tied to actions (ANCHOR: [{action, at, span?}], or one) moves
+    # with them: the times its code says are those of when it was written,
+    # when each action started at AT. A layer may animate several moments:
+    # each tie covers the written times in its SPAN [from, to] (none = the
+    # nearest), and they move by as much as its action has moved since.
+    ties_ = anchor if isinstance(anchor, list) else ([anchor] if isinstance(anchor, dict) else [])
+    starts_ = {a_.get("id"): a_.get("startMs") for a_ in (S.get("actions") or []) if a_.get("id")}
+    moves_ = []
+    for t_ in ties_:
+        if not isinstance(t_, dict) or not t_.get("action"):
+            continue
+        if t_["action"] not in starts_:
+            raise RuntimeError(f"tied to action {t_['action']}, which is no longer in the scene")
+        at_ = float(t_.get("at") or 0)
+        sp_ = t_.get("span") if isinstance(t_.get("span"), list) and len(t_["span"]) == 2 else [at_, at_]
+        moves_.append((float(sp_[0]), float(sp_[1]), float(starts_[t_["action"]] or 0) - at_))
+
+    def _t(ms):
+        # The tie whose stretch of written times holds MS (SPAN), else the
+        # nearest one.
+        if not moves_:
+            return float(ms)
+        x_ = float(ms)
+        return x_ + min(moves_, key=lambda m_: max(m_[0] - x_, x_ - m_[1], 0.0))[2]
+
+    def prop(pid):
+        return bpy.data.objects.get(f"prop_{pid}")
+
+    def char(cid, part="root"):
+        c_ = CHARS.get(cid)
+        return c_.get(part) if c_ else None
+
+    def cam(sid):
+        return CAMS.get(sid)
+
+    def frame(ms):
+        return ms_to_frame(int(_t(ms)))
+
+    def key_at(ob, path, ms, value=None):
+        """Set ob.<path> (optional) and key it at scene time MS."""
+        if value is not None:
+            setattr(ob, path, value)
+        ob.keyframe_insert(path, frame=ms_to_frame(int(_t(ms))))
+
+    def deg(*v):
+        return tuple(math.radians(float(x)) for x in v)
+
+    def clear_keys(ob, path, ms0=None, ms1=None):
+        """Drop ob's keys of PATH (every channel) between scene times ms0 and
+        ms1 (all when omitted), so the layer's own keys rule that stretch."""
+        ad = ob.animation_data
+        act = ad.action if ad else None
+        if act is None:
+            return
+        f0 = -1e9 if ms0 is None else ms_to_frame(int(_t(ms0)))
+        f1 = 1e9 if ms1 is None else ms_to_frame(int(_t(ms1)))
+        curves = []
+        try:
+            curves = list(act.fcurves)
+        except Exception:
+            for ly in getattr(act, "layers", []):
+                for st in ly.strips:
+                    for cb in st.channelbags:
+                        curves += list(cb.fcurves)
+        for fc in curves:
+            if fc.data_path != path:
+                continue
+            for kp in [k for k in fc.keyframe_points if f0 <= k.co.x <= f1][::-1]:
+                fc.keyframe_points.remove(kp)
+
+    def hold_in_hand(ob, cid, side="R", ms0=0, ms1=None, face=None):
+        """OB in the hole of CID's toy hand (side "L" / "R") from scene time
+        ms0 to ms1, whatever the arm does there (keyed every 2 frames after
+        the arm's own keys: call it AFTER keying the arm). Its keys outside
+        stay, so it travels into the hand and back. FACE: what its front
+        (a phone's screen: its thinnest side, +) shows itself to: "camera"
+        (the camera of the shot on screen at each moment), a shot id, a
+        point or an object; the hand turns at the wrist and the thing turns
+        in the hole so it does. False when it cannot."""
+        gp_ = bpy.data.objects.get(f"{cid}_grip{side}")
+        info_ = _thru_info(ob, True) if ob is not None else None
+        if gp_ is None or info_ is None:
+            return False
+        f0_ = frame(ms0)
+        f1_ = frame(ms1) if ms1 is not None else scn.frame_end
+        # Where it lies just before (it travels from there into the hand over
+        # a moment): keyed, or it would sit in the hand all along before.
+        r_ = max(1, int(0.25 * FPS))
+        fp_ = max(1, int(f0_) - r_)
+        _FMAP.pop(ob.name, None)
+        pre_ = (Vector(_chan_at(ob, "location", fp_, False)), Euler(_chan_at(ob, "rotation_euler", fp_, False)))
+        for pth_ in ("location", "rotation_euler"):
+            clear_keys(ob, pth_, ms0, ms1)
+        if fp_ < int(f0_):
+            ob.location, ob.rotation_euler = pre_
+            ob.keyframe_insert("location", frame=fp_)
+            ob.keyframe_insert("rotation_euler", frame=fp_)
+        prev_ = ob.rotation_euler.copy()
+        frs_ = list(range(int(f0_), int(f1_), 2)) + [int(f1_)]
+        _HAND_KEYED.setdefault(ob.name, []).append((int(f0_), int(f1_)))  # the hold pass leaves these
+        bx_ = gp_.rotation_euler.x
+        if face is not None:
+            for pth_ in ("rotation_euler",):
+                clear_keys(gp_, pth_, ms0, ms1)
+            gp_.rotation_euler = (bx_, 0, 0)
+            gp_.keyframe_insert("rotation_euler", frame=fp_)
+            gp_.keyframe_insert("rotation_euler", frame=int(f1_) + r_)
+        ctr_, li_, half_ = info_
+        b_ = _prop_box(ob)
+        ti_ = min((i for i in range(3) if i != li_), key=lambda i: b_[1][i] * abs(ob.scale[i]))
+
+        def face_pt(f_):
+            tg_ = face
+            if tg_ == "camera":
+                ms_ = (f_ - 1) * 1000.0 / FPS
+                sh_ = next((x for x in shots if (x.get("startMs") or 0) <= ms_ < (x.get("startMs") or 0) + (x.get("durationMs") or 0)), None)
+                tg_ = sh_.get("id") if sh_ else None
+            if isinstance(tg_, str) and tg_ in _by_id:
+                # From the shot itself: its camera may not stand there yet
+                # while the layers run.
+                sh_ = _by_id[tg_]
+                kfs_ = [k for k in (sh_.get("keyframes") or []) if k.get("position")]
+                if kfs_:
+                    t_ = (f_ - 1) * 1000.0 / FPS - (sh_.get("startMs") or 0)
+                    a_ = max([k for k in kfs_ if k.get("t", 0) <= t_] or kfs_[:1], key=lambda k: k.get("t", 0))
+                    b_ = min([k for k in kfs_ if k.get("t", 0) >= t_] or kfs_[-1:], key=lambda k: k.get("t", 0))
+                    u_ = 0.0 if b_.get("t", 0) == a_.get("t", 0) else (t_ - a_.get("t", 0)) / (b_.get("t", 0) - a_.get("t", 0))
+                    return Vector(a_["position"]).lerp(Vector(b_["position"]), max(0.0, min(1.0, u_)))
+                if (sh_.get("camera") or {}).get("position"):
+                    return Vector(sh_["camera"]["position"])
+            if isinstance(tg_, str) and tg_ in CAMS:
+                return _mw_at(CAMS[tg_], f_, False).translation
+            if isinstance(tg_, str):
+                tg_ = bpy.data.objects.get(tg_)
+            if hasattr(tg_, "matrix_world"):
+                return _mw_at(tg_, f_, False).translation
+            if isinstance(tg_, (list, tuple, Vector)):
+                return Vector(tg_)
+            return None
+
+        for f_ in frs_:
+            G_ = _mw_at(gp_, f_, False)
+            P_ = face_pt(f_) if face is not None else None
+            if P_ is None:
+                loc_, q_ = _lego_pose(ob, G_, info_)
+            else:
+                # The wrist roll that best shows its front: the hole (its
+                # long axis) square to the line of sight, as upright as can be.
+                G0_ = _mw_at(gp_.parent, f_, False) @ gp_.matrix_parent_inverse @ Matrix.LocRotScale(
+                    gp_.location, Euler((bx_, 0, 0)), gp_.scale)  # the grip with no roll
+                # The hand only ROLLS about the forearm (the grip's own z),
+                # always on the arm (user, 22/12/2026), never swings round.
+                best_ = None
+                for k_ in range(-72, 73):
+                    ph_ = math.radians(k_ * 2.5)
+                    Gk_ = G0_ @ Euler((0, 0, ph_)).to_matrix().to_4x4()
+                    ax_ = (Gk_.to_3x3() @ Vector((0, -1, 0))).normalized()
+                    v_ = (P_ - Gk_.translation).normalized()
+                    sc_ = abs(ax_.dot(v_)) * 4 - abs(ax_.z) * 0.15 + abs(ph_) * 0.02
+                    if best_ is None or sc_ < best_[0]:
+                        best_ = (sc_, ph_, Gk_)
+                _, ph_, G_ = best_
+                gp_.rotation_euler = _wrist(bx_, ph_)
+                gp_.keyframe_insert("rotation_euler", frame=f_)
+                # Its front square to the camera, whatever the arm allows; its
+                # long axis as near the hole's as that leaves (it may tilt
+                # in the hole: a screen must read, user 22/12/2026).
+                # Upright to the camera (a screen reads portrait), held by
+                # its bottom end so its whole face shows.
+                fr_ = (P_ - G_.translation).normalized()
+                ax_ = Vector((0, 0, 1)) - fr_ * fr_.z
+                if ax_.length < 1e-3:
+                    ax_ = (G_.to_3x3() @ Vector((0, -1, 0))) - fr_ * (G_.to_3x3() @ Vector((0, -1, 0))).dot(fr_)
+                ax_ = ax_.normalized()
+                cols_ = [None, None, None]
+                cols_[li_], cols_[ti_] = ax_, fr_
+                oi_ = 3 - li_ - ti_
+                cols_[oi_] = cols_[(oi_ + 1) % 3].cross(cols_[(oi_ + 2) % 3]).normalized()
+                q_ = Matrix((cols_[0], cols_[1], cols_[2])).transposed().to_quaternion()
+                off_ = ctr_.copy()
+                off_[li_] -= half_ * 0.88
+                off_ = Vector((off_.x * ob.scale.x, off_.y * ob.scale.y, off_.z * ob.scale.z))
+                loc_ = G_.translation - q_.to_matrix() @ off_
+            M_ = Matrix.Translation(loc_) @ q_.to_matrix().to_4x4()
+            if ob.parent is not None:
+                M_ = (_mw_at(ob.parent, f_, False) @ ob.matrix_parent_inverse).inverted() @ M_
+            ob.location = M_.to_translation()
+            ob.rotation_euler = M_.to_euler("XYZ", prev_)
+            prev_ = ob.rotation_euler.copy()
+            ob.keyframe_insert("location", frame=f_)
+            ob.keyframe_insert("rotation_euler", frame=f_)
+        return True
+
+    return {"bpy": bpy, "math": math, "Vector": Vector, "Euler": Euler, "scn": scn, "S": S, "_G": globals(),
+            "CHARS": CHARS, "CAMS": CAMS, "FPS": FPS, "prop": prop, "char": char, "cam": cam,
+            "frame": frame, "key_at": key_at, "deg": deg, "clear_keys": clear_keys,
+            "hold_in_hand": hold_in_hand, "wrist_roll": _wrist, "__name__": "scene_layer"}
+
+
+_HAND_KEYED = {}  # prop name -> [(frame from, frame to)] a layer put in a hand itself
+
+
+def _purge_cut_keys():
+    """A layer's keys for a stretch taken out of the scene (clips removed:
+    _clock.js layoutShots ties them far past the end): gone."""
+    lim_ = ms_to_frame(5e9)
+    for ob_ in list(bpy.data.objects) + list(bpy.data.materials) + list(bpy.data.lights):
+        for fc_ in fcurves_of(ob_):
+            for kp_ in [k_ for k_ in fc_.keyframe_points if k_.co.x > lim_][::-1]:
+                fc_.keyframe_points.remove(kp_)
+
+
+def _rebake_thru_holds():
+    """After the Blender layers: a layer may have posed an arm that holds
+    something (a phone to the mouth). What a toy hand holds stays IN its
+    hole whatever the arm does (user rule, 22/12/2026: for every figure,
+    always), so every one-hand hold of a long thing is keyed again from the
+    arm as the layers left it."""
+    for h_ in _HB:
+        pr_ = h_["prop"]
+        if (h_.get("thru") is None and h_.get("rim") is None) or pr_.parent is not None:
+            continue
+        gp_ = bpy.data.objects.get(f"{h_['ch']['id']}_grip{h_['sides'][0]}")
+        if gp_ is None:
+            continue
+        f0_ = h_["fa"] + int(h_.get("into") or 0)
+        f1_ = h_["fb"]
+        if f1_ <= f0_:
+            continue
+        paths_ = ("location", "rotation_euler") if h_.get("thru") is not None else ("location",)
+        own0_ = _HAND_KEYED.get(pr_.name) or []
+        for fc_ in fcurves_of(pr_):
+            if fc_.data_path in paths_:
+                for kp_ in [k_ for k_ in fc_.keyframe_points if f0_ <= k_.co.x <= f1_
+                            and not any(a_ - 2 <= k_.co.x <= b_ + 2 for a_, b_ in own0_)][::-1]:
+                    fc_.keyframe_points.remove(kp_)
+        _FMAP.pop(pr_.name, None)
+        prev_ = Euler(_chan_at(pr_, "rotation_euler", f0_, False))
+        own_ = _HAND_KEYED.get(pr_.name) or []
+        for f_ in list(range(f0_, f1_, 2)) + [f1_]:
+            if any(a_ - 2 <= f_ <= b_ + 2 for a_, b_ in own_):
+                continue
+            if h_.get("thru") is None:
+                c_ = _rim_centre(_mw_at(gp_, f_, False).translation, _mw_at(h_["ch"]["hips"], f_, False), h_["rim"])
+                pr_.location = c_ - Vector((0, 0, (pr_.get("h") or 0.2) / 2))
+                pr_.keyframe_insert("location", frame=f_)
+                continue
+            loc_, q_ = _lego_pose(pr_, _mw_at(gp_, f_, False), h_["thru"])
+            pr_.location = loc_
+            pr_.rotation_euler = q_.to_euler("XYZ", prev_)
+            prev_ = pr_.rotation_euler.copy()
+            pr_.keyframe_insert("location", frame=f_)
+            pr_.keyframe_insert("rotation_euler", frame=f_)
+        set_key_interp(pr_, "LINEAR")
+
+
+_LAYER_ERR = {}
+for _ly in (S.get("blender") or []):
+    if not isinstance(_ly, dict) or not isinstance(_ly.get("code"), str) or not _ly["code"].strip():
+        continue
+    _lid = str(_ly.get("id") or "layer")
+    try:
+        exec(compile(_ly["code"], f"blender-layer:{_lid}", "exec"), _layer_ns(_ly.get("anchor")))
+        print(f"[scene3d] blender layer {_lid}: ok", flush=True)
+    except Exception as _e:
+        import traceback as _tb
+        _fr = [f_ for f_ in _tb.extract_tb(_e.__traceback__) if f_.filename == f"blender-layer:{_lid}"]
+        _ln = _fr[-1].lineno if _fr else None
+        _src = _ly["code"].splitlines()[_ln - 1].strip() if _ln and _ln <= len(_ly["code"].splitlines()) else ""
+        _LAYER_ERR[_lid] = f"{type(_e).__name__}: {_e}" + (f" (line {_ln}: {_src})" if _ln else "")
+        # No "Traceback" header: one failing layer must not fail the build.
+        print(f"[scene3d] blender layer {_lid} FAILED: {_LAYER_ERR[_lid]}", flush=True)
+if S.get("blender"):
+    try:
+        _purge_cut_keys()
+        _rebake_thru_holds()
+    except Exception as _e:
+        print(f"[scene3d] hold rebake failed: {_e}", flush=True)
+try:
+    _lf = os.path.join(os.path.dirname(os.path.abspath(args.scene)), "blender-layers.json")
+    if S.get("blender"):
+        with open(_lf, "w") as _f:
+            json.dump({"errors": _LAYER_ERR}, _f)
+    elif os.path.exists(_lf):
+        os.remove(_lf)
+except Exception:
+    pass
+
+# Each place is lit on its own (built after the main lighting above, which
+# becomes the main set's): see _place_lighting.
+try:
+    _build_places()
+    _show_place(JOBS[0]["shot"])
+except Exception as e:
+    print("[scene3d] places failed:", repr(e), flush=True)
 
 # ─────────────────────────────────────────────────── render settings ──
 
@@ -3216,25 +4864,35 @@ def eevee_clean(live=False):
     # Directional, contrasty light like a lit set: low ambient, a strong key,
     # and the room shell (walls / ceiling) lets the key in instead of
     # throwing the whole interior into one flat shadow.
-    try:
-        bgn = scn.world.node_tree.nodes.get("Background")
-        if bgn and SKY is None:  # a flat-colour world: keep it as a low ambient
-            bgn.inputs["Strength"].default_value = min(bgn.inputs["Strength"].default_value, 1.0) * 0.35
-    except Exception:
-        pass
+    # Every place's world (each place has its own sky / ambient).
+    for w_ in {id(x): x for x in [scn.world] + [v.get("world") for v in PLACE_LIGHT.values()] if x}.values():
+        try:
+            bgn = w_.node_tree.nodes.get("Background")
+            flat = not any(n.bl_idname == "ShaderNodeTexSky" for n in w_.node_tree.nodes)
+            if bgn and flat and not w_.get("_ambient"):  # a flat-colour world: keep it as a low ambient
+                # From the world's own strength (kept on it): applied twice, the
+                # ambient would sink to a third of a third.
+                raw = w_.get("_raw_strength")
+                if raw is None:
+                    raw = w_["_raw_strength"] = float(bgn.inputs["Strength"].default_value)
+                bgn.inputs["Strength"].default_value = min(raw, 1.0) * 0.35
+        except Exception:
+            pass
     for ob in bpy.data.objects:
         if ob.name.startswith("wall_") or ob.name in ("ceiling", "backdrop"):
             try:
                 ob.visible_shadow = False
             except Exception:
                 pass
-    try:
-        sun_ob = bpy.data.objects.get("sun")
-        if sun_ob:
-            sun_ob.data.energy = max(sun_ob.data.energy, 4.5)
-            sun_ob.data.angle = min(sun_ob.data.angle, math.radians(1.2))
-    except Exception:
-        pass
+    for sun_ob in [bpy.data.objects.get("sun")] + [v.get("sun") for k, v in PLACE_LIGHT.items() if k != "set"]:
+        try:
+            # A sun switched off (a night / interior place's key is its rig)
+            # stays off.
+            if sun_ob and sun_ob.data.energy > 0:
+                sun_ob.data.energy = max(sun_ob.data.energy, 4.5)
+                sun_ob.data.angle = min(sun_ob.data.angle, math.radians(1.2))
+        except Exception:
+            pass
     vt, lk, ex = "AgX", "AgX - Medium High Contrast", (-0.1 if SKY is None else 0.0)
     if args.grade:
         g = (args.grade.split(":") + ["", "", ""])[:3]
@@ -3563,18 +5221,457 @@ if args.live:
     ORDER = [j["shot"] for j in JOBS]
     from gpu_extras.batch import batch_for_shader
 
+    def _section_code(first, upto, stop_at=None):
+        """This script's code from section FIRST to section UPTO (or to the
+        line STOP_AT), compiled with its own line numbers."""
+        import re as re_
+        src_ = open(globals()["__file__"], "r", encoding="utf-8").read().split("\n")
+        def at_(name):
+            for i_, ln_ in enumerate(src_):
+                m_ = re_.match(r"^# ─+ ?([^─]+?) ─+$", ln_)
+                if m_ and m_.group(1).strip().startswith(name):
+                    return i_
+            raise RuntimeError(f"section {name} not found")
+        a_, b_ = at_(first), at_(upto)
+        if stop_at:
+            b_ = next(i_ for i_ in range(a_, b_) if src_[i_].startswith(stop_at))
+        return compile("\n" * a_ + "\n".join(src_[a_:b_]), globals()["__file__"], "exec")
+
+    def _hot_places(only=None):
+        """Who stands in which place, again, from where each one first acts:
+        only someone whose place changed moves to its collection."""
+        if not PLACES or len(PLACES) < 2:
+            return
+        first = {}
+        for a in acts:
+            first.setdefault(a.get("character"), ms_to_frame(a.get("startMs")))
+            if isinstance(a.get("prop"), str):
+                first.setdefault(f"prop_{a['prop']}", ms_to_frame(a.get("startMs")))
+        keep = scn.frame_current
+        for name_, fr_ in first.items():
+            if only is not None and name_ not in only:
+                continue
+            ch_ = CHARS.get(name_)
+            o = ch_["root"] if ch_ else bpy.data.objects.get(str(name_))
+            # A place's own root (its set / its location prop) never moves.
+            if o is None or o.parent is not None or o.name in PLACES:
+                continue
+            scn.frame_set(fr_)
+            p_ = Vector((o.matrix_world.translation.x, o.matrix_world.translation.y, 0.0))
+            k = min(PLACES, key=lambda k_: (PLACES[k_][1] - p_).length)
+            co = PLACES[k][0]
+            if co in o.users_collection:
+                continue
+            for x in [o] + list(o.children_recursive):
+                for c_ in list(x.users_collection):
+                    c_.objects.unlink(x)
+                co.objects.link(x)
+        scn.frame_set(keep)
+
+    def _snap_entry(ob):
+        return (ob, _act_copy(ob), (ob.location.copy(), ob.rotation_euler.copy(), ob.rotation_quaternion.copy(),
+                                    ob.rotation_axis_angle[:], ob.scale.copy()), ob.parent, ob.parent_type,
+                ob.parent_bone, ob.matrix_parent_inverse.copy(), ob.rotation_mode, ob.hide_viewport, ob.hide_render)
+
+    def _alive(ob):
+        try:
+            ob.name
+            return True
+        except ReferenceError:
+            return False
+
+    def _hot_rebuild(old_s, new_s):
+        """Props and characters whose card changed (look, size, position,
+        model…) are built again, ALONE, in this world: the old ones go, the
+        new ones take their place in the kept pre-animation world. Returns
+        (characters, props) rebuilt, for the re-animation to start from."""
+        def props_of(s_):
+            return {str(p_.get("id") or p_.get("shape") or p_.get("kind")): p_
+                    for p_ in ((s_.get("set") or {}).get("props") or s_.get("props") or [])}
+
+        def chars_of(s_):
+            return {c_.get("id") or f"char{i_}": c_ for i_, c_ in enumerate(s_.get("characters") or [])}
+
+        same = lambda a_, b_: json.dumps(a_, sort_keys=True) == json.dumps(b_, sort_keys=True)
+        op_, np_ = props_of(old_s), props_of(new_s)
+        oc_, nc_ = chars_of(old_s), chars_of(new_s)
+        ch_p = {k_ for k_ in set(op_) | set(np_) if not same(op_.get(k_), np_.get(k_))}
+        ch_c = {k_ for k_ in set(oc_) | set(nc_) if not same(oc_.get(k_), nc_.get(k_))}
+        if list(oc_) != [k_ for k_ in nc_ if k_ in oc_] and not ch_c >= set(nc_):
+            raise RuntimeError("the cast was reordered")
+        # A prop standing on / referring to a rebuilt one is rebuilt with it.
+        grow = True
+        while grow:
+            grow = False
+            for k_, p_ in np_.items():
+                if k_ not in ch_p and any(isinstance(v_, str) and v_ in ch_p for v_ in p_.values()):
+                    ch_p.add(k_)
+                    grow = True
+        if not ch_p and not ch_c:
+            return set(), set()
+        for k_ in ch_p:
+            for p_ in (op_.get(k_), np_.get(k_)):
+                if p_ and (p_.get("locationId") or p_.get("lighting")):
+                    raise RuntimeError(f"a place's own prop changed ({k_})")
+        dead = []
+        for k_ in ch_p:
+            r_ = bpy.data.objects.get(f"prop_{k_}")
+            if r_ is not None:
+                dead += [r_, *r_.children_recursive]
+        for k_ in ch_c:
+            c_ = CHARS.pop(k_, None)
+            _ANIM_SNAP["py"].get("CHARS", {}).pop(k_, None)
+            if c_ is not None:
+                dead += [c_["root"], *c_["root"].children_recursive]
+        if dead:
+            bpy.data.batch_remove(list({id(o_): o_ for o_ in dead}.values()))
+        before = set(bpy.data.objects)
+        for k_, p_ in np_.items():
+            if k_ in ch_p:
+                build_prop(p_)
+        for i_, c_ in enumerate(new_s.get("characters") or []):
+            cid_ = c_.get("id") or f"char{i_}"
+            if cid_ in ch_c:
+                build_block_figure(c_, i_)
+        # The cast in its order (loops over CHARS run in it).
+        order_ = list(nc_)
+        for d_ in (CHARS, _ANIM_SNAP["py"].setdefault("CHARS", {})):
+            if d_ is not CHARS:
+                for cid_ in ch_c:
+                    if cid_ in CHARS:
+                        d_[cid_] = _snap_copy(CHARS[cid_])
+            kept_ = {k_: d_[k_] for k_ in order_ if k_ in d_}
+            d_.clear()
+            d_.update(kept_)
+        new_objs = [o_ for o_ in bpy.data.objects if o_ not in before]
+        for e_ in _ANIM_SNAP["objs"]:
+            if not _alive(e_[0]) and e_[1] is not None and _alive(e_[1]):
+                bpy.data.actions.remove(e_[1])  # the kept keys of what is gone
+        _ANIM_SNAP["objs"] = [e_ for e_ in _ANIM_SNAP["objs"] if _alive(e_[0])] + [_snap_entry(o_) for o_ in new_objs]
+        _ANIM_SNAP["others"] = [e_ for e_ in _ANIM_SNAP["others"] if _alive(e_[0])]
+        _ANIM_SNAP["names"] |= {o_.name for o_ in new_objs}
+        LIVE["_rebuilt_roots"] = [o_ for o_ in new_objs if o_.parent is None]
+        print(f"[scene3d] hot rebuilt props {sorted(k_ for k_ in ch_p if k_ in np_)} characters {sorted(k_ for k_ in ch_c if k_ in nc_)}", flush=True)
+        return {k_ for k_ in ch_c if k_ in nc_}, ch_p
+
+    def _place_tree(o, fr):
+        """A rebuilt thing into the place it stands in (at frame FR)."""
+        if not PLACES or len(PLACES) < 2 or not _alive(o) or o.parent is not None:
+            return
+        scn.frame_set(fr)
+        p_ = Vector((o.matrix_world.translation.x, o.matrix_world.translation.y, 0.0))
+        co = PLACES[min(PLACES, key=lambda k_: (PLACES[k_][1] - p_).length)][0]
+        for x in [o] + list(o.children_recursive):
+            for c_ in list(x.users_collection):
+                c_.objects.unlink(x)
+            co.objects.link(x)
+
+    def _touched(old_s, new_s, seed_c=(), seed_p=()):
+        """(characters, props) an edit of the actions re-animates: who has an
+        action that changed, whoever acts on or toward them (looks at them,
+        walks to them, receives from them), and every prop those touch with
+        everyone else who handles it. None = everything (the clock, the
+        first shot's camera or a fall changed, or it reaches most people)."""
+        def dur_(s_):
+            d_ = int(s_.get("durationMs") or 0)
+            for x_ in s_.get("shots") or []:
+                d_ = max(d_, int(x_.get("startMs") or 0) + int(x_.get("durationMs") or 0))
+            for x_ in s_.get("actions") or []:
+                d_ = max(d_, int(x_.get("endMs") or x_.get("startMs") or 0))
+            return max(d_, 1000)
+        if dur_(old_s) != dur_(new_s):  # holds run to the end of the clock
+            return None
+        def _layer_at(s_):  # where each tied layer plays: one moved = all again
+            st_ = {a_.get("id"): a_.get("startMs") for a_ in s_.get("actions") or [] if a_.get("id")}
+            out_ = {}
+            for l_ in s_.get("blender") or []:
+                if not isinstance(l_, dict) or not l_.get("anchor"):
+                    continue
+                an_ = l_["anchor"] if isinstance(l_["anchor"], list) else [l_["anchor"]]
+                out_[l_.get("id")] = [st_.get((x_ or {}).get("action")) for x_ in an_]
+            return out_
+        if _layer_at(old_s) != _layer_at(new_s):
+            return None
+        old_shots, new_shots = old_s.get("shots") or [], new_s.get("shots") or []
+        if (old_shots[:1] and new_shots[:1] and json.dumps(old_shots[0].get("camera"), sort_keys=True)
+                != json.dumps(new_shots[0].get("camera"), sort_keys=True)):
+            return None
+        from collections import Counter
+        oa, na = old_s.get("actions") or [], new_s.get("actions") or []
+        co_ = Counter(json.dumps(a_, sort_keys=True) for a_ in oa)
+        cn_ = Counter(json.dumps(a_, sort_keys=True) for a_ in na)
+        changed = [json.loads(k_) for k_ in ((co_ - cn_) + (cn_ - co_)).elements()]
+        props_all = {str(p_.get("id")) for p_ in (SETD.get("props") or [])}
+        # Who may stand / face somewhere else after the edit: only then do the
+        # ones looking at them, walking to them or turning to them change.
+        # A gesture, a face, a line or a glance moves nobody.
+        still_ = ("gesture", "expression", "emotion", "speak", "talk", "look_at", "look")
+        aff_c, aff_p = set(seed_c), set(seed_p)
+        moved = set(seed_c)
+        for a_ in changed:
+            if (a_.get("type") or "").lower() in ("tumble", "impact"):
+                return None
+            if a_.get("character") in CHARS:
+                aff_c.add(a_.get("character"))
+                if (a_.get("type") or "").lower() not in still_:
+                    moved.add(a_.get("character"))
+            aff_p |= {v_ for v_ in a_.values() if isinstance(v_, str) and v_ in props_all}
+        grow = True
+        while grow:
+            grow = False
+            for a_ in oa + na:
+                x_ = a_.get("character")
+                if x_ not in CHARS:
+                    continue
+                refs = {v_ for k_, v_ in a_.items() if k_ != "character" and isinstance(v_, str)}
+                rc, rp = {v_ for v_ in refs if v_ in CHARS}, {v_ for v_ in refs if v_ in props_all}
+                typ_ = (a_.get("type") or "").lower()
+                mutual = typ_ == "give"
+                # A hand-over keys the receiver's arms too: giver and receiver
+                # re-animate together, whichever of them is touched.
+                if x_ not in aff_c and ((rc & moved) or (rp & aff_p) or (mutual and rc & aff_c)):
+                    aff_c.add(x_)
+                    grow = True
+                if x_ not in moved and (rc & moved) and typ_ not in still_:
+                    moved.add(x_)  # walks / turns toward someone who moved
+                    grow = True
+                if x_ in aff_c and not rp <= aff_p:
+                    aff_p |= rp
+                    grow = True
+                if mutual and x_ in aff_c and not rc <= aff_c:
+                    aff_c |= rc
+                    grow = True
+        if len(aff_c) > 0.6 * len(CHARS):
+            return None
+        return aff_c, aff_p
+
+    def _hot_anim(path_):
+        """Re-animate THIS world from the scene at PATH_ (its actions, timing
+        and cameras changed; the set, the cast and the props did not): the
+        world goes back to how it was before anything moved, then only the
+        animation, the cameras, who-is-where and the Blender layers run."""
+        global S, shots, _by_id, JOBS, SHOT, DUR_MS, SETD, ORDER, _HOT_ANIM, acts, _HOT_ONLY, RW, RH, aspect
+        t0_ = time.time()
+        with open(path_, "r", encoding="utf-8") as f_:
+            new_ = json.load(f_)
+        pre = {k_: globals().get(k_) for k_ in _ANIM_SNAP["py"]}
+        a_end = _A_END_KEYS
+        LIVE["_rebuilt_roots"] = []
+        seed_c, seed_p = _hot_rebuild(S, new_)
+        part_ = _touched(S, new_, seed_c, seed_p)
+        t1_ = time.time()
+        if part_ is None:
+            _anim_restore(_ANIM_SNAP)
+        else:
+            aff_c, aff_p = part_
+            objs_ = set()
+            for cid_ in aff_c:
+                if cid_ not in CHARS:
+                    continue
+                r_ = CHARS[cid_]["root"]
+                objs_ |= {r_, *r_.children_recursive}
+            for pid_ in aff_p:
+                r_ = bpy.data.objects.get(f"prop_{pid_}")
+                if r_ is not None:
+                    objs_ |= {r_, *r_.children_recursive}
+            _anim_restore(_ANIM_SNAP, only=objs_, chars=aff_c)
+        print(f"[scene3d] hot restore {time.time() - t1_:.2f}"
+              + (f" (only {sorted(part_[0])} + props {sorted(part_[1])})" if part_ else " (all)"), flush=True)
+        S = new_
+        res_ = S.get("resolution") or {}
+        new_res = (args.width or int(res_.get("width") or 960), args.height or int(res_.get("height") or 540))
+        res_changed = new_res != (RW, RH)
+        if res_changed:  # the frame's shape: the cameras below frame for it
+            RW, RH = new_res
+            aspect = RW / RH
+        shots = S.get("shots") or []
+        _by_id = {s_.get("id"): s_ for s_ in shots}
+        JOBS = [{"shot": s_.get("id")} for s_ in shots]
+        SHOT = _by_id[JOBS[0]["shot"]]
+        DUR_MS = scene_duration_ms()
+        scn.frame_end = ms_to_frame(DUR_MS)
+        SETD = S.get("set") or {}
+        _HOT_ANIM = True
+        for ob_ in [o_ for o_ in bpy.data.objects if o_.name.startswith(("cam_", "cam_target_")) and o_.name not in _ANIM_SNAP["names"]]:
+            d_ = ob_.data
+            bpy.data.objects.remove(ob_, do_unlink=True)
+            if d_ is not None and d_.users == 0 and isinstance(d_, bpy.types.Camera):
+                bpy.data.cameras.remove(d_)
+        # Every place shown while it animates: a hidden collection is not
+        # evaluated, so who stands in another place than the one on screen
+        # would be read where they were (keys built on stale positions).
+        # (When only some people re-animate, only the places holding them and
+        # whoever / whatever their actions refer to: each place shown makes
+        # every frame step slower.)
+        need_ = None
+        if part_ is not None:
+            names_ = set(part_[0]) | set(part_[1])
+            for a_ in new_.get("actions") or []:
+                if a_.get("character") in part_[0]:
+                    names_ |= {v_ for v_ in a_.values() if isinstance(v_, str)}
+            need_ = set()
+            for n_ in names_:
+                o_ = CHARS[n_]["root"] if n_ in CHARS else bpy.data.objects.get(f"prop_{n_}")
+                if o_ is not None:
+                    need_.add(o_)
+        for co_, _c in PLACES.values():
+            show_ = need_ is None or any(co_ in o_.users_collection for o_ in need_)
+            co_.hide_viewport = not show_
+            co_.hide_render = not show_
+        # The viewport must not redraw (EEVEE) at every frame the animation
+        # steps through: solid while it runs, its own look again after.
+        sp_, _r_ = _view3d()
+        shade_ = sp_.shading.type if sp_ else None
+        if sp_:
+            sp_.shading.type = "SOLID"
+        full_acts = S.get("actions") or []
+        if part_ is not None:
+            # Only the actions of who is re-animated (the rest keep their keys).
+            S = dict(S)
+            S["actions"] = [a_ for a_ in full_acts if a_.get("character") in part_[0]]
+            _HOT_ONLY = set(part_[0])
+        try:
+            tl_ = []
+            for a_, b_ in (("actions", "gestures"), ("gestures", "interactions"), ("interactions", "vehicles"),
+                           ("vehicles", "camera")):
+                t1_ = time.time()
+                exec(_section_code(a_, b_), globals())
+                tl_.append(f"{a_} {time.time() - t1_:.2f}")
+            print("[scene3d] hot sections: " + ", ".join(tl_), flush=True)
+        finally:
+            S = new_
+            _HOT_ONLY = None
+            acts = sorted(S.get("actions") or [], key=lambda a__: int(a__.get("startMs") or 0))
+            if sp_ and shade_:
+                sp_.shading.type = shade_
+        # Every camera again, with the whole scene (they frame its people,
+        # wherever they stand: every place shown).
+        for co_, _c in PLACES.values():
+            co_.hide_viewport = False
+            co_.hide_render = False
+        t1_ = time.time()
+        exec(_section_code("camera", "one place at a time"), globals())
+        print(f"[scene3d] hot cameras {time.time() - t1_:.2f}", flush=True)
+        # What the later sections (lighting, places, the stage) added to the
+        # script's state stays; what the old animation added does not.
+        for k_, (keys_, sub_) in a_end.items():
+            old_, cur_ = pre.get(k_), globals().get(k_)
+            if not isinstance(old_, dict) or not isinstance(cur_, dict):
+                continue
+            for kk in old_:
+                if kk not in cur_ and kk not in keys_:
+                    cur_[kk] = old_[kk]
+                elif isinstance(old_[kk], dict) and isinstance(cur_.get(kk), dict):
+                    for k3 in old_[kk]:
+                        if k3 not in cur_[kk] and k3 not in sub_.get(kk, ()):
+                            cur_[kk][k3] = old_[kk][k3]
+        t1_ = time.time()
+        _hot_places(None if part_ is None else set(part_[0]) | {f"prop_{p_}" for p_ in part_[1]})
+        first_ = {}
+        for a_ in acts:
+            first_.setdefault(a_.get("character"), ms_to_frame(a_.get("startMs")))
+            if isinstance(a_.get("prop"), str):
+                first_.setdefault(f"prop_{a_['prop']}", ms_to_frame(a_.get("startMs")))
+        for o_ in LIVE.get("_rebuilt_roots") or []:
+            if not _alive(o_) or any(c_ is PLACES[k_][0] for k_ in PLACES for c_ in o_.users_collection):
+                continue
+            cid_ = next((c_ for c_, ch_ in CHARS.items() if ch_["root"] is o_), None)
+            _place_tree(o_, first_.get(cid_ or o_.name, 1))
+        if LIVE.get("_rebuilt_roots") or res_changed:
+            # The look passes every material / light of the world went through
+            # (and the render's frame size).
+            exec(_section_code("render settings", "output"), globals())
+            _live_look()  # the stage's own (no shadows): those passes turn them on
+        print(f"[scene3d] hot places {time.time() - t1_:.2f}", flush=True)
+        for sh_ in shots:
+            pk_ = _place_of_shot(sh_)
+            if pk_ is not None:
+                SHOT_PLACE[sh_.get("id")] = pk_
+        t1_ = time.time()
+        exec(_layers_code(), globals())
+        print(f"[scene3d] hot layers {time.time() - t1_:.2f}", flush=True)
+        ORDER = [j_["shot"] for j_ in JOBS]
+        if LIVE.get("shot") not in CAMS:
+            LIVE["shot"] = ORDER[0]
+        for k_ in ("home_bvh", "boxes", "occl_boxes", "on_wall", "slabs", "walls_box", "cut_want"):
+            LIVE.pop(k_, None)
+        LIVE["paths"] = {}
+        LIVE.get("aim_paths", {}).clear()
+        LIVE["lit_for"] = None
+        LIVE["cut_dirty"] = True
+        _PLACE_SHOWN[0] = None
+        LIVE["dirty"] = max(LIVE.get("dirty", 0), 2)
+        print(f"[scene3d] hot re-animation in {time.time() - t0_:.2f}s", flush=True)
+        return time.time() - t0_
+
+    def _layers_code():
+        """The 'blender layers' section without its last part (the places,
+        built once)."""
+        import re as re_
+        src_ = open(globals()["__file__"], "r", encoding="utf-8").read().split("\n")
+        a_ = next(i_ for i_, l_ in enumerate(src_) if re_.match(r"^# ─+ blender layers \(agent\) ─+$", l_))
+        b_ = next(i_ for i_ in range(a_, len(src_)) if src_[i_] == "try:" and src_[i_ + 1].strip() == "_build_places()")
+        return compile("\n" * a_ + "\n".join(src_[a_:b_]), globals()["__file__"], "exec")
+
+    def _scene_window():
+        """The stretch of the clock filmed by the story scene under the
+        playhead (a scene3d holds a whole sequence): its shots' span. The
+        whole clock when the shots carry no story scene."""
+        sh = _by_id.get(LIVE.get("stage_shot"))
+        if sh is None:
+            now = float(LIVE.get("stage_ms") or 0)
+            sh = next((x for x in shots if float(x.get("startMs") or 0) <= now
+                       < float(x.get("startMs") or 0) + float(x.get("durationMs") or 0)), None)
+        tag = (sh or {}).get("storyScene")
+        if not tag:
+            return 0.0, float(DUR_MS)
+        mine = [x for x in shots if x.get("storyScene") == tag]
+        return (min(float(x.get("startMs") or 0) for x in mine),
+                max(float(x.get("startMs") or 0) + float(x.get("durationMs") or 0) for x in mine))
+
+    def _participants(who):
+        """Who takes part in the scene under the playhead: someone with an
+        action in its stretch of the clock (user, 21/12/2026: the overview
+        shows the actors of THIS scene, never the people of the other
+        places of the sequence)."""
+        w0, w1 = _scene_window()
+        busy = set()
+        for a in acts:
+            t0 = float(a.get("startMs") or 0)
+            t1 = float(a.get("endMs") or t0)
+            if t0 < w1 and t1 >= w0:
+                # "to" may be a point ([x, y]) as well as a character id.
+                for who_ in (a.get("character"), a.get("to")):
+                    if isinstance(who_, str):
+                        busy.add(who_)
+        return [cid for cid in who if cid in busy] or who
+
     def _near_active_cam(who):
-        """Who the overview takes into account: those near the active camera.
-        Someone very far off (left behind on a train) would shrink everything
-        to specks, so they no longer count. A camera far from everyone (a long
-        shot) keeps the nearest and whoever is close to them."""
-        cam = CAMS.get(LIVE.get("stage_shot"))
+        """Of those, the ones the active camera films and whoever is near
+        them: someone far off (in another place, left behind on a train)
+        would shrink everything to specks. The camera's subject is the
+        participants nearest what it looks at; the rest count within a few
+        metres of them."""
+        sid = LIVE.get("stage_shot")
+        cam = CAMS.get(sid)
         if cam is None or not who:
             return who
-        p = cam.matrix_world.translation
-        dist = {cid: (CHARS[cid]["root"].matrix_world.translation - p).length for cid in who}
-        limit = max(30.0, min(dist.values()) + 10.0)
-        return [cid for cid in who if dist[cid] <= limit]
+        tob = bpy.data.objects.get(f"cam_target_{sid}")
+        p = (tob or cam).matrix_world.translation
+        flat = lambda v: Vector((v.x, v.y, 0.0))
+        d = {cid: (flat(CHARS[cid]["root"].matrix_world.translation) - flat(p)).length for cid in who}
+        if min(d.values()) > 15.0:
+            # The camera films somewhere none of them is (a photo of another
+            # place, an empty shot): whoever is there, else nobody (the view
+            # then holds the camera and what it looks at).
+            who = [cid for cid in CHARS if (flat(CHARS[cid]["root"].matrix_world.translation) - flat(p)).length <= 15.0]
+            if not who:
+                return []
+            d = {cid: (flat(CHARS[cid]["root"].matrix_world.translation) - flat(p)).length for cid in who}
+        pos = {cid: CHARS[cid]["root"].matrix_world.translation.copy() for cid in who}
+        near = min(d.values())
+        focus = [cid for cid in who if d[cid] <= near + 3.0]
+        return [cid for cid in who if min((flat(pos[cid]) - flat(pos[f])).length for f in focus) <= 8.0]
 
     def _stage_home():
         """The stage's opening view: framed on the ACTION, not the whole set
@@ -3583,7 +5680,7 @@ if args.live:
         street would blow the frame up) around the playhead, seen 3/4 from the
         side, across the axis the action spreads along, as close as fits."""
         cast = [c.get("id") for c in S.get("characters") or [] if c.get("characterId") and c.get("id") in CHARS]
-        who = cast or list(CHARS)
+        who = _participants(cast or list(CHARS))
         pts = []
         keep = scn.frame_current
         # Around NOW (the playhead), not the whole scene: a cast walking
@@ -3599,10 +5696,17 @@ if args.live:
         # playhead it flipped from one moment to the next): the side the
         # shots are filmed from, so what they frame faces the view instead
         # of the back of a wall. No cameras: across the cast's long axis.
+        # With a shot on the playhead the view stands on THAT camera's side
+        # (user, 20/12/2026: the stage must show the scene the right way round
+        # for the camera, not from behind what it films); a set piece in the
+        # way still moves it (below). No shot: every camera's side, averaged.
+        _act = LIVE.get("stage_shot") if LIVE.get("stage_shot") in CAMS else None
         hs = LIVE.get("home_side")
-        if not hs or hs[0] != (S.get("id"), DUR_MS):
+        if not hs or hs[0] != (S.get("id"), DUR_MS, _act):
             look = Vector((0.0, 0.0, 0.0))
             for sid_, cam_ in CAMS.items():
+                if _act is not None and sid_ != _act:
+                    continue
                 tob_ = bpy.data.objects.get(f"cam_target_{sid_}")
                 sh_ = _by_id.get(sid_)
                 if tob_ is None or sh_ is None:
@@ -3624,8 +5728,9 @@ if args.live:
                 a = math.radians(35)  # 3/4: 35 deg off square
                 sq = Vector((0.0, -1.0, 0.0)) if wide else Vector((-1.0, 0.0, 0.0))
                 side = Vector((sq.x * math.cos(a) - sq.y * math.sin(a), sq.x * math.sin(a) + sq.y * math.cos(a), 0))
-            hs = LIVE["home_side"] = ((S.get("id"), DUR_MS), side)
+            hs = LIVE["home_side"] = ((S.get("id"), DUR_MS, _act), side)
         scn.frame_set(keep)
+        had_cast = bool(pts)
         if CAMS and not S.get("cardPreview"):
             # The shot's camera is part of the picture: the view holds it
             # with the cast (or alone, on a blank shot) and what it looks at,
@@ -3639,10 +5744,10 @@ if args.live:
                 tob_ = bpy.data.objects.get(f"cam_target_{sid_}")
                 cp_ = cam_.matrix_world.translation.copy()
                 pts.append(cp_)
-                if tob_ is not None and not who:
+                if tob_ is not None and not had_cast:
                     tp_ = tob_.matrix_world.translation.copy()
                     pts += [tp_, Vector((tp_.x, tp_.y, 0.0))]
-            a = math.radians(60)
+            a = math.radians(35)
             sd = hs[1]
             hs = (hs[0], Vector((sd.x * math.cos(a) - sd.y * math.sin(a), sd.x * math.sin(a) + sd.y * math.cos(a), 0.0)))
         if not pts:
@@ -3738,13 +5843,16 @@ if args.live:
         once: the home view looks for a clear angle with hundreds of rays,
         and casting them at the whole scene (a crowd of figures, thousands of
         parts) froze Blender for seconds on every scene switch."""
-        if "home_bvh" in LIVE:
-            return LIVE["home_bvh"]
+        # One tree per place shown (each shot shows only its place; a hidden
+        # place has no evaluated mesh).
+        cache = LIVE.setdefault("home_bvh", {})
+        if _PLACE_SHOWN[0] in cache:
+            return cache[_PLACE_SHOWN[0]]
         from mathutils.bvhtree import BVHTree
         dg_ = bpy.context.evaluated_depsgraph_get()
         verts, polys = [], []
         for ob, _lo, _hi in _stage_boxes():
-            if ob.name.startswith(("cam", "Cam")):
+            if ob.name.startswith(("cam", "Cam")) or not ob.visible_get():
                 continue
             ev = ob.evaluated_get(dg_)
             try:
@@ -3758,8 +5866,8 @@ if args.live:
             verts += [mw @ v.co for v in me.vertices]
             polys += [[base + k for k in p.vertices] for p in me.polygons]
             ev.to_mesh_clear()
-        LIVE["home_bvh"] = BVHTree.FromPolygons(verts, polys) if polys else BVHTree.FromPolygons([], [])
-        return LIVE["home_bvh"]
+        cache[_PLACE_SHOWN[0]] = BVHTree.FromPolygons(verts, polys) if polys else BVHTree.FromPolygons([], [])
+        return cache[_PLACE_SHOWN[0]]
 
     def _stage_boxes():
         """World bounds of every set mesh (cached: the set does not move)."""
@@ -3974,8 +6082,15 @@ if args.live:
                         t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
                 if t0 > t1:
                     continue
-                inv = ob.matrix_world.inverted()
-                hit, loc, _n, _i = ob.ray_cast(inv @ o, (inv.to_3x3() @ d).normalized())
+                # A hidden place's objects (each shot shows only its place)
+                # have no evaluated mesh: they hide nothing.
+                try:
+                    if not ob.visible_get():
+                        continue
+                    inv = ob.matrix_world.inverted()
+                    hit, loc, _n, _i = ob.ray_cast(inv @ o, (inv.to_3x3() @ d).normalized())
+                except (RuntimeError, ReferenceError):
+                    continue
                 if not hit:
                     continue
                 w = ob.matrix_world @ loc
@@ -4021,7 +6136,60 @@ if args.live:
             vl = scn.view_layers.new("stage")
         return vl
 
+    def _on_wall():
+        """What hangs on each wall slab (a picture, a door, a window, a
+        shelf, a clock): thin along the wall's normal, touching its face,
+        inside its span. A wall the cut hides takes these with it (user: the
+        pictures and doors of a hidden wall must go too). Cached."""
+        if "on_wall" in LIVE:
+            return LIVE["on_wall"]
+        out = {}
+        sl = _slabs()
+        slab_names = {ob.name for ob, _c, _n in sl}
+        cast = {o_.name for ch in CHARS.values() for o_ in [ch["root"]] + list(ch["root"].children_recursive)}
+        cands = []
+        for o_ in scn.objects:
+            if o_.type != "MESH" or o_.name in slab_names or o_.name in cast or o_.name.startswith(("cam", "Cam", "sky_dome")):
+                continue
+            moving, x_ = False, o_
+            while x_ is not None:
+                if x_.animation_data:
+                    moving = True
+                    break
+                x_ = x_.parent
+            if moving:
+                continue
+            cands.append((o_, [o_.matrix_world @ Vector(c_) for c_ in o_.bound_box]))
+        for ob, c, n in sl:
+            t = Vector((-n.y, n.x, 0.0))
+            wc = [ob.matrix_world @ Vector(c_) for c_ in ob.bound_box]
+            wn = [(v - c).dot(n) for v in wc]
+            wt = [(v - c).dot(t) for v in wc]
+            half = (max(wn) - min(wn)) / 2
+            t0, t1 = min(wt) - 0.05, max(wt) + 0.05
+            z0, z1 = min(v.z for v in wc) - 0.05, max(v.z for v in wc) + 0.05
+            mine = []
+            for o_, cs in cands:
+                on_ = [(v - c).dot(n) for v in cs]
+                ot = [(v - c).dot(t) for v in cs]
+                oz = [v.z for v in cs]
+                thick = max(on_) - min(on_)
+                near = min(abs(x) for x in on_) <= half + 0.12
+                if thick <= 0.45 and near and max(abs(x) for x in on_) <= half + 0.5 \
+                        and min(ot) >= t0 and max(ot) <= t1 and min(oz) >= z0 and max(oz) <= z1 \
+                        and max(max(ot) - min(ot), max(oz) - min(oz)) >= 0.15:
+                    mine.append(o_.name)
+            out[ob.name] = mine
+        LIVE["on_wall"] = out
+        return out
+
     def _apply_cut(want):
+        # A hidden wall takes what hangs on it.
+        try:
+            ow = _on_wall()
+            want = set(want) | {m for w_ in want for m in ow.get(w_, ())}
+        except Exception as e:
+            print("[scene3d] on-wall:", repr(e), flush=True)
         hidden = LIVE.setdefault("cut", set())
         vl = _stage_layer()
         for name in hidden - want:
@@ -4365,7 +6533,7 @@ if args.live:
         (centre, points). Falls back to the active camera's aim."""
         cast = [c.get("id") for c in S.get("characters") or [] if c.get("characterId") and c.get("id") in CHARS]
         pts = []
-        for cid in _near_active_cam(cast or list(CHARS)):
+        for cid in _near_active_cam(_participants(cast or list(CHARS))):
             root = CHARS[cid]["root"].matrix_world.translation
             pts += [root.copy(), root + Vector((0, 0, float(CHARS[cid].get("height") or 1.7)))]
         tob = bpy.data.objects.get(f"cam_target_{LIVE['stage_shot']}")
@@ -4508,6 +6676,8 @@ if args.live:
         draw handler, the world and its data); then the builder runs again,
         in this process, on the new scene — same port. Compiled shaders stay
         in the process, so the next scene draws in a fraction of a cold start."""
+        import time as _tm
+        _t0 = _tm.time()
         print(f"[scene3d] live reload -> {req.get('scene')}", flush=True)
         for conn in list(LIVE["clients"]):
             try:
@@ -4533,16 +6703,55 @@ if args.live:
             bpy.types.SpaceView3D.draw_handler_remove(LIVE["draw_h"], "WINDOW")
         except Exception:
             pass
-        # The world and everything it made.
-        for ob_ in list(bpy.data.objects):
-            bpy.data.objects.remove(ob_, do_unlink=True)
-        for co_ in list(bpy.data.collections):
-            bpy.data.collections.remove(co_)
+        # While the next world builds, the viewport must not draw it with
+        # EEVEE: every frame_set of the build would re-evaluate and redraw
+        # (a reload took 2.5x a cold build). The new run sets it back.
+        try:
+            sp_, _r_ = _view3d()
+            if sp_:
+                sp_.shading.type = "SOLID"
+        except Exception:
+            pass
+        # The world and everything it made, in ONE batch (one by one, 2000+
+        # objects took seconds).
+        try:
+            bpy.data.batch_remove(list(bpy.data.objects) + list(bpy.data.collections))
+        except Exception:
+            for ob_ in list(bpy.data.objects):
+                bpy.data.objects.remove(ob_, do_unlink=True)
+            for co_ in list(bpy.data.collections):
+                bpy.data.collections.remove(co_)
         for vl_ in list(scn.view_layers)[1:]:
             scn.view_layers.remove(vl_)
+        # The models this Blender imported stay (import_model's cache): their
+        # meshes, materials, pictures and node groups.
+        keep_ = set()
+
+        def _keep_tree(nt_):
+            if nt_ is None or nt_ in keep_:
+                return
+            keep_.add(nt_)
+            for n_ in nt_.nodes:
+                if getattr(n_, "image", None) is not None:
+                    keep_.add(n_.image)
+                _keep_tree(getattr(n_, "node_tree", None))
+
+        for id_ in list(bpy.data.meshes) + list(bpy.data.lights):
+            if id_.get("koi_cache"):
+                keep_.add(id_)
+                for m_ in getattr(id_, "materials", []):
+                    if m_ is not None:
+                        keep_.add(m_)
+                        _keep_tree(m_.node_tree)
+        try:
+            bpy.data.batch_remove([id_ for coll_ in (bpy.data.actions, bpy.data.cameras, bpy.data.lights, bpy.data.meshes,
+                                                     bpy.data.curves, bpy.data.materials, bpy.data.images,
+                                                     bpy.data.node_groups, bpy.data.worlds) for id_ in coll_ if id_ not in keep_])
+        except Exception as e_:
+            print(f"[scene3d] live reload: batch remove: {e_}", flush=True)
         for coll_ in (bpy.data.actions, bpy.data.cameras, bpy.data.lights, bpy.data.meshes, bpy.data.curves,
                       bpy.data.materials, bpy.data.images, bpy.data.node_groups, bpy.data.worlds):
-            for id_ in list(coll_):
+            for id_ in [x_ for x_ in coll_ if x_ not in keep_]:
                 try:
                     coll_.remove(id_)
                 except Exception:
@@ -4551,6 +6760,7 @@ if args.live:
             bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
         except Exception:
             pass
+        print(f"[scene3d] live reload: old world cleared in {_tm.time() - _t0:.1f}s", flush=True)
         argv_ = sys.argv[:]
         i_ = argv_.index("--scene")
         argv_[i_ + 1] = req["scene"]
@@ -4558,10 +6768,12 @@ if args.live:
 
         def _again():
             sys.argv = argv_
+            _t1 = _tm.time()
             try:
                 with open(script_, "r", encoding="utf-8") as f_:
                     code_ = compile(f_.read(), script_, "exec")
                 exec(code_, {"__name__": "__main__", "__file__": script_})
+                print(f"[scene3d] live reload: world built in {_tm.time() - _t1:.1f}s", flush=True)
             except SystemExit:
                 print("Traceback: reload exited", flush=True)
             except Exception:
@@ -4593,6 +6805,10 @@ if args.live:
         if job["i"] == 0 and LIVE.get("lit_for") != job["shot"]:
             apply_shot_light(_by_id[job["shot"]])
             LIVE["lit_for"] = job["shot"]
+        _show_place(job["shot"])  # the next live tick shows the stage's again
+        # Until it does, the world shows the STRIP's place: no stage or
+        # preview frame may go out (the stage lit another clip's place).
+        LIVE["place_lent"] = True
         scn.frame_set(ms_to_frame(job["times"][job["i"]]))
         LIVE["main_fr"] = None
         LIVE["stage_fr"] = None
@@ -4771,21 +6987,49 @@ if args.live:
         return out
 
     def _rebuild_cam(sid):
-        for name in (f"cam_{sid}", f"cam_target_{sid}"):
-            ob = bpy.data.objects.get(name)
-            if ob is not None:
-                data = ob.data
-                bpy.data.objects.remove(ob, do_unlink=True)
-                if data is not None and data.users == 0:
-                    bpy.data.cameras.remove(data)
-        was_scene_cam = scn.camera is None
-        CAMS[sid] = build_camera(_by_id[sid])
-        LIVE.setdefault("fcurves", {}).pop(sid, None)
+        cam_ = bpy.data.objects.get(f"cam_{sid}")
+        tgt_ = bpy.data.objects.get(f"cam_target_{sid}")
+        fresh_ = False
+        if cam_ is not None and tgt_ is not None and cam_.type == "CAMERA" and cam_.data.users == 1:
+            fr_ = scn.frame_current
+            CAMS[sid] = build_camera(_by_id[sid], reuse=(cam_, tgt_))
+            was_scene_cam = False
+            if scn.frame_current == fr_ and LIVE.get("main_fr") == fr_:
+                # Same objects, same frame: only the camera's new keys to
+                # evaluate, not the whole world (a full frame_set, ~50 ms).
+                try:
+                    bpy.context.view_layer.update()
+                    _stage_layer().depsgraph.update()
+                    fresh_ = True
+                except Exception:
+                    fresh_ = False
+        else:
+            for name in (f"cam_{sid}", f"cam_target_{sid}"):
+                ob = bpy.data.objects.get(name)
+                if ob is not None:
+                    data = ob.data
+                    bpy.data.objects.remove(ob, do_unlink=True)
+                    if data is not None and data.users == 0:
+                        bpy.data.cameras.remove(data)
+            was_scene_cam = scn.camera is None
+            CAMS[sid] = build_camera(_by_id[sid])
+        prev_ = LIVE.setdefault("fcurves", {}).pop(sid, None)
+        if prev_ is not None:
+            LIVE.setdefault("fcurves_prev", {})[sid] = prev_
         LIVE.setdefault("skeys", {}).pop(sid, None)
+        sh_ = _by_id[sid]
+        kf_ = sh_.get("keyframes") or (sh_.get("camera") or {}).get("keyframes")
+        if kf_ and all(isinstance(k_.get("position"), (list, tuple)) and isinstance(k_.get("target"), (list, tuple))
+                       for k_ in kf_):
+            # Explicit keys are read straight from the shot (no frame_set):
+            # at once, so the stage never draws the camera with no keys (they
+            # all vanished after deleting one, until the playhead moved).
+            LIVE["skeys"][sid] = _shot_keys(sid)
         if was_scene_cam:
             scn.camera = CAMS[sid]
         LIVE["paths"].pop(sid, None)
-        LIVE["stage_stale"] = True  # re-evaluate the frame with the new camera
+        if not fresh_:
+            LIVE["stage_stale"] = True  # re-evaluate the frame with the new camera
 
     def _screen_ray(x, y):
         """Ray from the stage camera through (x, y) of its image (0..1, y down)
@@ -5557,6 +7801,12 @@ if args.live:
         cache = LIVE.setdefault("fcurves", {})
         if sid in cache:
             return cache[sid]
+        # Mid-drag the lane keeps the curve it had (sampling it again is up
+        # to 13 frame_sets inside the draw, on every step of the drag); the
+        # draw after the hand lets go brings the real one.
+        prev_ = LIVE.get("fcurves_prev", {}).get(sid)
+        if prev_ is not None and time.time() - LIVE.get("cam_edit_at", 0.0) < 0.3:
+            return prev_
         cam = CAMS[sid]
         cd = cam.data
         sh = _by_id[sid]
@@ -5668,6 +7918,9 @@ if args.live:
                 return False
             if c.get("shot") in _by_id:
                 v["shot"] = c.get("shot")
+            # Parked: its clip is not under the playhead (the preview shows
+            # a rendered take there). It never decides the place or light.
+            v["park"] = bool(c.get("park"))
             v["ms"] = max(0.0, min(float(c.get("ms") or 0), float(DUR_MS)))
             # A PARKED preview (its clip is not under the playhead: it waits
             # on that clip's first frame) never takes the clock from the
@@ -5779,7 +8032,8 @@ if args.live:
             LIVE["cut_dirty"] = True
             # Orbiting draws fast (1 sample, like playback); the full-quality
             # frame lands a beat after it stops.
-            LIVE["moved_at"] = time.time()
+            LIVE["moved_at"] = LIVE["view_moved_at"] = time.time()
+            return "stage"  # only the stage moved: the timeline preview keeps its frame
         elif k == "rec":  # REC on the stage: record the shot camera live (see _rec_start)
             if c.get("on"):
                 _rec_stop(False)
@@ -5901,6 +8155,7 @@ if args.live:
             return False
         elif k == "cam_edit":
             LIVE["cam_edit_at"] = time.time()
+            LIVE["edit_settled"] = False
             # Dragging the shot camera (orbiting framed through it) is motion
             # too: 1 sample while it moves, the full-quality frame after. It
             # was drawn at full quality every frame (user: "framed, it is slow
@@ -5954,6 +8209,109 @@ if args.live:
             LIVE["free"] = {"pos": Vector(c["pos"]), "tgt": Vector(c["target"]), "lens": float(c.get("lens") or 35)}
         elif k == "load":  # pooled Blender: drop this scene, build another in this process
             LIVE["reload"] = {"scene": c.get("scene"), "script": c.get("script")}
+            return False
+        elif k == "exec":  # Python in this open Blender (the agent's direct hand), output back
+            import io as io_
+            import contextlib as cl_
+            buf_ = io_.StringIO()
+            err_ = None
+            try:
+                with cl_.redirect_stdout(buf_):
+                    exec(compile(c.get("code") or "", "blender-live", "exec"), _layer_ns())
+            except Exception as e_:
+                import traceback as tb_
+                fr_ = [f_ for f_ in tb_.extract_tb(e_.__traceback__) if f_.filename == "blender-live"]
+                ln_ = fr_[-1].lineno if fr_ else None
+                src_ = (c.get("code") or "").splitlines()
+                err_ = f"{type(e_).__name__}: {e_}" + (f" (line {ln_}: {src_[ln_ - 1].strip()})" if ln_ and ln_ <= len(src_) else "")
+            for k_ in ("home_bvh", "boxes", "occl_boxes", "on_wall", "slabs", "walls_box", "cut_want"):
+                LIVE.pop(k_, None)
+            LIVE["paths"] = {}
+            LIVE["cut_dirty"] = True
+            LIVE["dirty"] = max(LIVE.get("dirty", 0), 2)
+            _send_json({"type": "exec_result", "rid": c.get("rid"), "out": buf_.getvalue()[-20000:], "error": err_}, only=conn)
+            return False
+        elif k == "anim":  # actions / timing changed: re-animate this world, no rebuild
+            try:
+                took_ = _hot_anim(c.get("scene"))
+                _send_json({"type": "anim_done", "rid": c.get("rid"), "ok": True, "s": took_}, only=conn)
+            except Exception as e_:
+                import traceback as tb_
+                print("[scene3d] hot re-animation failed:", tb_.format_exc(), flush=True)
+                _send_json({"type": "anim_done", "rid": c.get("rid"), "ok": False, "error": repr(e_)}, only=conn)
+            return False
+        elif k == "hot_shots":  # shots whose camera changed: rebuild THOSE cameras only
+            done_ = []
+            for sh_ in c.get("shots") or []:
+                sid_ = sh_.get("id")
+                if not sid_:
+                    continue
+                for nm_ in (f"cam_{sid_}", f"cam_target_{sid_}"):
+                    ob_ = bpy.data.objects.get(nm_)
+                    if ob_ is not None:
+                        bpy.data.objects.remove(ob_, do_unlink=True)
+                _by_id[sid_] = sh_
+                try:
+                    CAMS[sid_] = build_camera(sh_)
+                    pk_ = _place_of_shot(sh_)
+                    if pk_ is not None:
+                        SHOT_PLACE[sid_] = pk_
+                    if sid_ not in ORDER:
+                        ORDER.append(sid_)
+                    done_.append(sid_)
+                except Exception as e_:
+                    print(f"[scene3d] hot camera {sid_} failed: {e_!r}", flush=True)
+            ORDER.sort(key=lambda x_: int(_by_id[x_].get("startMs") or 0))
+            LIVE["paths"] = {}
+            LIVE.get("aim_paths", {}).clear()
+            LIVE["lit_for"] = None
+            _PLACE_SHOWN[0] = None
+            LIVE["dirty"] = max(LIVE.get("dirty", 0), 2)
+            print(f"[scene3d] hot cameras: {done_}", flush=True)
+            _send_json({"type": "hot_done", "shots": done_}, only=conn)
+            return False
+        elif k == "look":  # frames of a shot for the agent (same path as filmstrips)
+            sid_ = c.get("shot")
+            if sid_ in CAMS:
+                LIVE.setdefault("strip_q", []).insert(0, {"conn": conn, "shot": sid_, "out": c["out"], "i": 0,
+                                                          "times": [float(t_) for t_ in c.get("times") or []],
+                                                          "w": int(c.get("w") or 640), "h": int(c.get("h") or 360)})
+            else:
+                _send_json({"type": "strip_done", "shot": sid_, "out": c.get("out"), "skipped": True}, only=conn)
+            return False
+        elif k == "exec_layers":  # Blender layers run in place (no rebuild)
+            errs = {}
+            try:
+                with open(c.get("errfile") or "", "r") as f_:
+                    errs = json.load(f_).get("errors") or {}
+            except Exception:
+                pass
+            for ly in c.get("layers") or []:
+                lid = str(ly.get("id") or "layer")
+                errs.pop(lid, None)
+                try:
+                    exec(compile(ly.get("code") or "", f"blender-layer:{lid}", "exec"), _layer_ns(ly.get("anchor")))
+                    print(f"[scene3d] blender layer {lid}: ok (in place)", flush=True)
+                except Exception as e_:
+                    errs[lid] = f"{type(e_).__name__}: {e_}"
+                    print(f"[scene3d] blender layer {lid} FAILED: {errs[lid]}", flush=True)
+            try:
+                _purge_cut_keys()
+                _rebake_thru_holds()
+            except Exception as e_:
+                print(f"[scene3d] hold rebake failed: {e_}", flush=True)
+            try:
+                with open(c.get("errfile"), "w") as f_:
+                    json.dump({"errors": errs}, f_)
+            except Exception:
+                pass
+            # What the stage worked out from the geometry is stale now.
+            for k_ in ("home_bvh", "boxes", "occl_boxes", "on_wall", "slabs", "walls_box", "cut_want"):
+                LIVE.pop(k_, None)
+            LIVE["paths"] = {}
+            LIVE["cut_dirty"] = True
+            LIVE["dirty"] = max(LIVE.get("dirty", 0), 2)
+            _send_json({"type": "exec_done", "errors": errs}, only=conn)
             return False
         elif k == "ping":  # the engine's health check: this loop is alive
             _send_json({"type": "pong"}, only=conn)
@@ -6037,9 +8395,15 @@ if args.live:
                 # when nothing changed turned shadows back on — a recompile of
                 # every material (seconds without frames: a frozen stage on
                 # each scene change). Only a real switch sets them up.
-                if not scn.render.engine.startswith("BLENDER_EEVEE"):
+                # Once per run, though: a pooled Blender keeps the previous
+                # scene's engine (EEVEE) and grade, so "already EEVEE" skipped
+                # the lit look for the new scene: full-strength world, the
+                # clay grade's exposure, a bright flat set (user, 21/12/2026:
+                # "la iluminación la veo cambiada" after a scene change).
+                if not scn.render.engine.startswith("BLENDER_EEVEE") or not LIVE.get("eevee_look"):
                     set_engine("EEVEE")
                     eevee_clean(live=True)
+                    LIVE["eevee_look"] = True
                 _live_look()
             else:
                 workbench_studio()
@@ -6050,6 +8414,32 @@ if args.live:
                     sp.shading.type = c.get("type") or "RENDERED"
                 except Exception:
                     pass
+
+    def _merge_cam_drags(cmds):
+        """One drag of a camera handle in place of the run of them waiting.
+        Each costs a camera rebuild (~60 ms on a full set); the GUI sends one
+        every 33 ms, so taken one by one they piled up and every tick ran
+        them all (user: dragging an arrow froze the stage for seconds).
+        The steps of one drag add up: screen drags chain from-to, axis
+        moves and turns about the same axis sum."""
+        out = []
+        for c in cmds:
+            p = out[-1] if out else None
+            if (p is not None and c.get("cmd") == "cam_edit" and p.get("cmd") == "cam_edit"
+                    and c.get("op") in ("move", "aim", "key", "akey", "rotate", "krotate")
+                    and all(c.get(f_) == p.get(f_) for f_ in ("shot", "op", "index", "ms", "truck", "vertical", "axis"))
+                    and all((c.get(f_) is None) == (p.get(f_) is None) for f_ in ("drag", "delta", "angle"))):
+                m = dict(p)
+                if c.get("drag") is not None:
+                    m["drag"] = [p["drag"][0], p["drag"][1], c["drag"][2], c["drag"][3]]
+                if c.get("delta") is not None:
+                    m["delta"] = [float(a_) + float(b_) for a_, b_ in zip(p["delta"], c["delta"])]
+                if c.get("angle") is not None:
+                    m["angle"] = float(p["angle"]) + float(c["angle"])
+                out[-1] = m
+            else:
+                out.append(c)
+        return out
 
     def _tick_body():
         now = time.time()
@@ -6064,6 +8454,7 @@ if args.live:
                 conn.setblocking(False)
                 LIVE["clients"].append(conn)
                 LIVE["dirty"] = 2
+                LIVE["views_due"] = True
         except BlockingIOError:
             pass
         for conn in list(LIVE["clients"]):
@@ -6072,16 +8463,24 @@ if args.live:
                 if not data:
                     raise ConnectionError()
                 b = LIVE["buf"].get(conn, b"") + data
+                lines_ = []
                 while b"\n" in b:
                     line, b = b.split(b"\n", 1)
                     if line.strip():
-                        # A command that changes nothing on screen (the
-                        # same frame / shot again) must not redraw: paused,
-                        # every redraw makes the player re-seek by a hair,
-                        # which re-sends the time — a loop that never ends.
-                        if _cmd(json.loads(line), conn) is not False:
-                            LIVE["dirty"] = 2
-                            LIVE["cmd_at"] = now
+                        lines_.append(json.loads(line))
+                for cmd_ in _merge_cam_drags(lines_):
+                    # A command that changes nothing on screen (the
+                    # same frame / shot again) must not redraw: paused,
+                    # every redraw makes the player re-seek by a hair,
+                    # which re-sends the time — a loop that never ends.
+                    t0_ = time.perf_counter()
+                    res_ = _cmd(cmd_, conn)
+                    _perf("cmd_" + str(cmd_.get("cmd")), t0_)
+                    if res_ is not False:
+                        LIVE["dirty"] = 2
+                        LIVE["cmd_at"] = now
+                        if res_ != "stage":
+                            LIVE["views_due"] = True
                 LIVE["buf"][conn] = b
             except BlockingIOError:
                 pass
@@ -6114,7 +8513,12 @@ if args.live:
                 # while the clock rests: the shot under it first, then the
                 # rest of the scene's shots, one per tick, so a later cut
                 # finds its path ready. Both are overlays: drawn when there.
-                if time.time() - LIVE.get("time_at", 0.0) > 0.35:
+                # Nor while a camera is being dragged: every step rebuilds
+                # it, and re-sampling its whole path each tick (a frame_set
+                # per frame of the shot) stalled the drag. Its path comes
+                # back the moment the hand lets go.
+                if (time.time() - LIVE.get("time_at", 0.0) > 0.35
+                        and time.time() - LIVE.get("cam_edit_at", 0.0) > 0.3):
                     skeys = LIVE.setdefault("skeys", {})
                     sid_ = LIVE["stage_shot"] if LIVE["stage_shot"] in _by_id else None
                     todo = [sid_] if sid_ and (sid_ not in LIVE["paths"] or sid_ not in skeys) else \
@@ -6124,17 +8528,28 @@ if args.live:
                             _cam_path(x)  # frame_set: never inside the draw callback
                         elif x not in skeys:
                             skeys[x] = _shot_keys(x)
+                # The drag just ended: one more stage frame with what was
+                # held back while it ran (the path, the focus lane).
+                if LIVE.get("cam_edit_at") and now - LIVE["cam_edit_at"] > 0.3 and not LIVE.get("edit_settled"):
+                    LIVE["edit_settled"] = True
+                    LIVE["dirty"] = max(LIVE.get("dirty", 0), 1)
                 _stage_cutaway(True)
             # The scene's light rig is built on first use (it moves the
             # frame, so it runs here, before the clock frame is set).
-            if follows:
-                lit = follows[-1]["shot"]
+            # A preview parked on another clip (the playhead is on a rendered
+            # take) is not looked at: the stage's shot decides the place, or
+            # the stage lit another clip's place (the kitchen went dark).
+            seen_ = [v_ for v_ in follows if not v_.get("park")]
+            if seen_ or (follows and not stage_on):
+                lit = (seen_ or follows)[-1]["shot"]
             else:
                 hits = _shot_at(LIVE["stage_ms"])
                 lit = LIVE["stage_shot"] if LIVE["stage_shot"] in _by_id else (hits[0] if hits else ORDER[0])
             if LIVE.get("lit_for") != lit:
                 LIVE["lit_for"] = lit
                 apply_shot_light(_by_id[lit])
+            _show_place(lit)  # only the place this shot is filmed in
+            LIVE["place_lent"] = False
             if LIVE.get("rec"):
                 _rec_step(now)
             elif stage_on:
@@ -6163,6 +8578,7 @@ if args.live:
                     LIVE["occl_once"] = True
                 LIVE["main_fr"] = fr
                 LIVE["clock_at"] = now
+                LIVE["views_due"] = True
                 # Playing: one draw per frame (two only for a lone change).
                 LIVE["dirty"] = 1 if now - LIVE.get("moved_at", 0.0) < 0.25 else 2
                 LIVE["moved_at"] = now
@@ -6212,6 +8628,7 @@ if args.live:
                 LIVE["moving"] = moving
                 if not moving:
                     LIVE["dirty"] = max(LIVE.get("dirty", 0), 1)
+                    LIVE["views_due"] = True  # the full-quality preview after an orbit
             # Redraw only when something changed: an idle scene costs
             # nothing, and a paused timeline sees a new frame (surface seed)
             # only when there is one. Shaders still compiling keep it going
@@ -6506,8 +8923,25 @@ void main() {
         if req == "strip":  # only the filmstrip frame: the views keep their last one
             _strip_draw(ctx, sp, reg, dg, used)
             return
+        if LIVE.get("place_lent"):
+            # A filmstrip borrowed the world for another place: stage and
+            # preview keep their last frame until the tick gives it back.
+            used.update(offscreen.keys())
+            LIVE["dirty"] = max(LIVE.get("dirty", 0), 1)
+            return
         ctl = LIVE.get("ctl", set())
         legacy = [c_ for c_ in LIVE["clients"] if c_ not in LIVE["views"] and c_ not in ctl]
+        # Orbiting the stage by hand changes nothing the timeline preview
+        # shows: redrawing it on every move (plus its DOF pass and its ship,
+        # and the player re-composing the timeline around it) halved the
+        # stage's frame rate. Anything else (time, a camera, a size, a new
+        # client) and the end of the orbit draw it again.
+        orbit_only = (LIVE["stage"] and not LIVE.get("views_due")
+                      and time.time() - LIVE.get("view_moved_at", 0.0) < 0.25)
+        if orbit_only:
+            used.update(offscreen.keys())  # the preview's buffers stay for when it draws again
+        else:
+            LIVE["views_due"] = False
         if LIVE["views"]:
             for conn, v in list(LIVE["views"].items()):
                 cam = CAMS.get(v["shot"])
@@ -6515,6 +8949,8 @@ void main() {
                     continue
                 w, h = v["w"], v["h"]
                 tag = id(conn)
+                if orbit_only:
+                    continue
                 t0_ = time.perf_counter()
                 o = _offscreen_k(("v", tag, w, h), w, h, used)
                 o.draw_view3d(scn, ctx.view_layer, sp, reg, cam.matrix_world.inverted(),
@@ -6699,6 +9135,15 @@ void main() {
         # An exception would unregister the timer for good: the process stays
         # up but deaf (no frames, no commands — a pooled one never loads).
         # Report each distinct error once and keep ticking.
+        t0_ = time.perf_counter()
+        gap_ = LIVE.get("tick_end")
+        if gap_ is not None:
+            _PERF.setdefault("tick_gap", [0, 0.0, 0.0])
+            a_ = _PERF["tick_gap"]
+            d_ = (t0_ - gap_) * 1000.0
+            a_[0] += 1
+            a_[1] += d_
+            a_[2] = max(a_[2], d_)
         try:
             return _tick_body()
         except Exception as e:
@@ -6708,6 +9153,9 @@ void main() {
                 import traceback
                 print("[scene3d] tick error:", traceback.format_exc(), flush=True)
             return 0.05
+        finally:
+            _perf("tick", t0_)
+            LIVE["tick_end"] = time.perf_counter()
 
     bpy.app.timers.register(_tick, first_interval=0.2, persistent=True)
     # Viewport look = the scene's own render engine (Workbench clay/sketch or
@@ -6853,29 +9301,40 @@ def _light_spec(sh):
     return spec if isinstance(spec, dict) else None
 
 
-_scene_key = []  # [(toward, hard, spec)] once worked out
+_scene_key = {}  # place -> (toward, hard, spec, back) once worked out
 
 
-def _scene_key_light():
+def _place_of(sid):
+    return SHOT_PLACE.get(sid) or "set"
+
+
+def _scene_key_light(pk="set"):
     """The scene's KEY light, fixed in the WORLD: the sun / window does not
     move when the film cuts to another camera. Worked out once, from the
     first shot (in story order) whose light says where it comes from — its
     direction is read against THAT shot's frame. None = no shot has a light."""
-    if _scene_key:
-        return _scene_key[0]
-    _scene_key.append(None)
-    for sh in sorted(_by_id.values(), key=lambda x: int(x.get("startMs") or 0)):
-        spec = _light_spec(sh)
+    # Per PLACE: each place has its own light, worked out from its own shots.
+    if pk in _scene_key:
+        return _scene_key[pk]
+    _scene_key[pk] = None
+    mine = [sh for sh in sorted(_by_id.values(), key=lambda x: int(x.get("startMs") or 0))
+            if not PLACES or _place_of(sh["id"]) == pk]
+    # A place none of whose shots says where its light comes from still gets
+    # its own key (it no longer borrows another place's): soft, frame left of
+    # its first shot.
+    dflt = None if not PLACES or any(_light_spec(sh) is not None for sh in mine) else {"key": "screen_left", "quality": "soft"}
+    for sh in mine:
+        spec = _light_spec(sh) or dflt
         cam = CAMS.get(sh["id"])
         if spec is None or cam is None:
             continue
         scn.frame_set(ms_to_frame(int(sh.get("startMs") or 0)))
         m = cam.matrix_world.to_3x3()
-        _scene_key[0] = (_key_dir(spec, m.col[0].normalized(), m.col[2].normalized()),
+        _scene_key[pk] = (_key_dir(spec, m.col[0].normalized(), m.col[2].normalized()),
                          str(spec.get("quality") or "soft").lower() == "hard", spec,
                          m.col[2].normalized())
         break
-    return _scene_key[0]
+    return _scene_key[pk]
 
 
 def _key_dir(spec, right, back):
@@ -6898,10 +9357,12 @@ def _key_dir(spec, right, back):
     return toward.normalized() * math.cos(math.radians(elev)) + up * math.sin(math.radians(elev))
 
 
-def _scene_subject():
-    """Centre and spread of everything the shots look at (each at its start)."""
+def _scene_subject(pk="set"):
+    """Centre and spread of everything the place's shots look at (each at its start)."""
     pts = []
     for s_ in _by_id.values():
+        if PLACES and _place_of(s_["id"]) != pk:
+            continue
         t_ = bpy.data.objects.get(f"cam_target_{s_['id']}")
         if t_ is None:
             continue
@@ -6913,7 +9374,7 @@ def _scene_subject():
     return c_, max((p_ - c_).length for p_ in pts)
 
 
-_scene_rig = []
+_scene_rig = set()  # places whose rig is built
 
 
 def apply_shot_light(sh):
@@ -6923,60 +9384,71 @@ def apply_shot_light(sh):
     cutting to another camera never moves, relights or switches anything.
     SH is only the shot about to be seen; the rig ignores it.
     Workbench gets the shadow direction, EEVEE a key (+ rim) rig."""
-    if _scene_rig:
+    # One rig per PLACE, made of that place's lights only (user: no place
+    # shares any light with another); the place switch shows / hides it.
+    pk = _place_of(sh["id"])
+    key = _scene_key_light(pk)
+    if key is not None:
+        try:
+            scn.display.light_direction = key[0]
+            scn.display.shadow_focus = 0.05 if key[1] else 0.6
+        except Exception:
+            pass
+    if pk in _scene_rig:
         return
-    _scene_rig.append(True)
-    key = _scene_key_light()
+    _scene_rig.add(pk)
     if key is None:
         return
     toward, hard, spec, kback = key
     up = Vector((0, 0, 1))
-    try:
-        scn.display.light_direction = toward
-        scn.display.shadow_focus = 0.05 if hard else 0.6
-    except Exception:
-        pass
+    pl = PLACE_LIGHT.get(pk) or {}
+    p_sun = pl.get("sun") or sun
+    p_fill = pl.get("fill") if pl else bpy.data.objects.get("fill")
+    p_preset = pl.get("preset") or preset
+    p_coll = PLACES[pk][0] if pk in PLACES else None
     # Lights live INSIDE the set (a sun would be blocked by the room's walls /
     # ceiling), aimed at the centre of all the action with a cone wide
     # enough to cover every shot's subject: soft = big area, hard = spot.
-    subj, spread = _scene_subject()
+    subj, spread = _scene_subject(pk)
     dist = float(spec.get("distance") or 3.0)
     cone = min(math.radians(160), max(math.radians(70), 2 * math.atan((spread + 1.0) / dist)))
-    if preset in DAYLIGHT:
+    if p_preset in DAYLIGHT:
         # Daylight: the SUN is the key — the shot only says where it comes
         # from (window on frame-left, backlight…). Never a studio spot.
-        sun.hide_render = False
-        sun.hide_viewport = False
-        sun.rotation_euler = toward.to_track_quat("Z", "Y").to_euler()
+        p_sun.hide_render = False
+        p_sun.hide_viewport = False
+        p_sun.rotation_euler = toward.to_track_quat("Z", "Y").to_euler()
         # A small sun disc (a wide one samples its penumbra = grain); softness
         # comes from shadow FILTERING instead.
-        sun.data.angle = math.radians(0.5 if hard else 1.2)
+        p_sun.data.angle = math.radians(0.5 if hard else 1.2)
         try:
-            sun.data.shadow_filter_radius = 1.5 if hard else 5.0
-            sun.data.use_shadow_jitter = False
+            p_sun.data.shadow_filter_radius = 1.5 if hard else 5.0
+            p_sun.data.use_shadow_jitter = False
         except Exception:
             pass
         rig = []
     else:
-        sun.hide_render = True
-        sun.hide_viewport = True
-        fill = bpy.data.objects.get("fill")
-        if fill:
-            fill.data.energy = 35
+        # Off for good (the place switch only toggles collections).
+        p_sun.data.energy = 0.0
+        if p_fill:
+            p_fill.data.energy = 35
         rig = [("key", toward, 450.0)]
     if spec.get("rim"):
         rig.append(("rim", (-kback * 0.9 + up * 0.6).normalized(), 300.0))
-    if spec.get("fill", True) and preset not in DAYLIGHT:
+    if spec.get("fill", True) and p_preset not in DAYLIGHT:
         rig.append(("fillside", (-Vector((toward.x, toward.y, 0)) + kback * 0.6 + up * 0.3).normalized(), 70.0))
     for name, vec, energy in rig:
-        lid = f"scenelight_{name}"
+        lid = f"scenelight_{name}" if pk == "set" else f"scenelight_{name}_{pk}"
         ob = _shot_lights.get(lid)
         if ob is None:
             # ONE shadow-casting light (the key, a spot — a big soft AREA's
             # shadow is sampled stochastically = grain); fill / rim only shape.
             ld = bpy.data.lights.new(lid, "SPOT" if name == "key" else "AREA")
             ob = bpy.data.objects.new(lid, ld)
-            link(ob)
+            if p_coll is not None:
+                p_coll.objects.link(ob)
+            else:
+                link(ob)
             _shot_lights[lid] = ob
         ob.location = subj + vec * dist
         ob.rotation_euler = (subj - ob.location).to_track_quat("-Z", "Y").to_euler()
@@ -7001,6 +9473,7 @@ def apply_shot_light(sh):
 
 if _STILL_PENDING:
     apply_shot_light(_by_id[JOBS[0]["shot"]])
+    _show_place(JOBS[0]["shot"])
     scn.camera = CAMS[JOBS[0]["shot"]]
     scn.frame_set(ms_to_frame(args.still))
     if hasattr(r.image_settings, "media_type"):  # Blender 5.x
@@ -7130,22 +9603,67 @@ def in_frame(cam, f0, f1):
     frames = sorted({f0, (f0 + f1) // 2, f1})
     chars, props = {}, {}
 
+    def _shown(o_):
+        try:
+            return o_.visible_get() and not o_.hide_render
+        except Exception:
+            return False
+
+    def _unblocked(ob, pts):
+        # Really SEEN, not only inside the frame: a ray from the lens reaches
+        # one of its points first. Another place (hidden), a plate behind the
+        # counter, a dock 40 m away behind the kitchen wall: not in the take,
+        # so their pictures never go to the video model.
+        own = {ob.name, *(c_.name for c_ in ob.children_recursive)}
+        dg_ = bpy.context.evaluated_depsgraph_get()
+        eye = cam.matrix_world.translation
+        for v in pts:
+            d = v - eye
+            L_ = d.length
+            if L_ < 1e-4:
+                return True
+            hit, loc, _n, _i, hob, _m = scn.ray_cast(dg_, eye, d / L_, distance=L_ + 0.05)
+            if not hit or hob is None or hob.name in own or (hob.original and hob.original.name in own):
+                return True
+            if (loc - eye).length >= L_ - 0.03:
+                return True
+        return False
+
     def _prop_in_view(ob):
         # Any part of its volume, not its origin: a long train whose origin
-        # sits off-screen still fills the frame with its boxcars.
+        # sits off-screen still fills the frame with its boxcars. Only what
+        # is shown (its place) and not hidden behind something else.
         pts = []
         for o_ in [ob, *ob.children_recursive]:
-            if o_.type == "MESH":
+            if o_.type == "MESH" and _shown(o_):
                 mw = o_.matrix_world
-                pts += [mw @ Vector(c) for c in o_.bound_box]
-        qs = [q for q in (world_to_camera_view(scn, cam, v) for v in (pts or [ob.matrix_world.translation])) if q.z > 0]
+                bb = [mw @ Vector(c) for c in o_.bound_box]
+                pts += bb + [sum(bb, Vector()) / 8.0]
+        if not pts:
+            if not _shown(ob):
+                return False
+            pts = [ob.matrix_world.translation]
+        cv = [(v, world_to_camera_view(scn, cam, v)) for v in pts]
+        qs = [q for _v, q in cv if q.z > 0]
         if not qs:
             return False
         xs, ys = [q.x for q in qs], [q.y for q in qs]
-        return max(xs) >= 0 and min(xs) <= 1 and max(ys) >= 0 and min(ys) <= 1
+        if not (max(xs) >= 0 and min(xs) <= 1 and max(ys) >= 0 and min(ys) <= 1):
+            return False
+        # Points inside the frame, pulled a hair towards its middle so a ray
+        # aimed at a corner does not graze past it.
+        mid = sum(pts, Vector()) / len(pts)
+        inside = [v.lerp(mid, 0.08) for v, q in cv if q.z > 0 and 0 <= q.x <= 1 and 0 <= q.y <= 1]
+        return _unblocked(ob, inside or [mid])
+
+    def _char_shown(parts):
+        r_ = parts["root"]
+        return any(_shown(o_) for o_ in [r_, *r_.children_recursive] if o_.type == "MESH")
     for fr in frames:
         scn.frame_set(fr)
         for cid, parts in CHARS.items():
+            if not _char_shown(parts):
+                continue  # in another place (hidden): not in this take
             root = parts["root"].matrix_world.translation
             hgt = float(parts.get("height") or 1.75)
             pts = [world_to_camera_view(scn, cam, root + Vector((0, 0, hgt * t))) for t in (0.05, 0.5, 0.95)]
@@ -7232,6 +9750,8 @@ def in_frame(cam, f0, f1):
         scn.frame_set(fr)
         seen = []
         for cid, parts in CHARS.items():
+            if not _char_shown(parts):
+                continue  # in another place (hidden): not in this take
             root = parts["root"].matrix_world.translation
             hgt = float(parts.get("height") or 1.75)
             qs = [world_to_camera_view(scn, cam, root + Vector((0, 0, hgt * t))) for t in (0.05, 0.5, 0.95)]
@@ -7285,6 +9805,7 @@ def in_frame(cam, f0, f1):
 
 for j in ([] if args.live else JOBS):  # live: Blender stays open, timers drive it
     apply_shot_light(_by_id[j["shot"]])
+    _show_place(j["shot"])
     scn.camera = CAMS[j["shot"]]
     scn.frame_start = ms_to_frame(j["fromMs"]) if j.get("fromMs") is not None else full_start
     scn.frame_end = (max(scn.frame_start, ms_to_frame(j["toMs"]))
@@ -7292,7 +9813,20 @@ for j in ([] if args.live else JOBS):  # live: Blender stays open, timers drive 
     if args.render_pass == "beauty":
         try:
             with open(j["out"].replace(".part.mp4", "").replace(".stills", "") + ".inframe.json", "w", encoding="utf-8") as fh:
-                json.dump(in_frame(CAMS[j["shot"]], scn.frame_start, scn.frame_end), fh)
+                inf_ = in_frame(CAMS[j["shot"]], scn.frame_start, scn.frame_end)
+                # The place this take is filmed in, and its location card: the
+                # take's set pictures are that card's, never another place's.
+                pk_ = SHOT_PLACE.get(j["shot"])
+                if pk_:
+                    inf_["place"] = pk_
+                    if pk_ == "set":
+                        lid_ = SETD.get("locationId")
+                    else:
+                        lid_ = next((p_.get("locationId") for p_ in (SETD.get("props") or [])
+                                     if "prop_" + str(p_.get("id")) == pk_), None)
+                    if lid_:
+                        inf_["locationId"] = lid_
+                json.dump(inf_, fh)
         except Exception as e:
             print(f"[scene3d] inframe {j['shot']}: {e}", file=sys.stderr)
     if j.get("stills"):
@@ -7320,11 +9854,34 @@ for j in ([] if args.live else JOBS):  # live: Blender stays open, timers drive 
             pass
         print(f"[scene3d] done {j['shot']} {len(j['stills'])} stills → {j['out']}", flush=True)
         continue
+    hidden_ = []
+    if j.get("noCast"):
+        # Camera-only reference (user, 22/12/2026: the video models copied the
+        # toy figures' motion whatever the prompt said): one still of the
+        # opening blocking WITH the figures, then the take with no figures at
+        # all, so there is no body motion left to copy.
+        try:
+            if hasattr(im, "media_type"):  # Blender 5.x
+                im.media_type = "IMAGE"
+            im.file_format = "PNG"
+            scn.frame_set(scn.frame_start)
+            r.filepath = j["out"].replace(".part.mp4", "") + ".blocking.png"
+            bpy.ops.render.render(write_still=True)
+        except Exception as e:
+            print(f"[scene3d] blocking still {j['shot']}: {e}", file=sys.stderr)
+        for parts_ in CHARS.values():
+            r_ = parts_["root"]
+            for o_ in [r_, *r_.children_recursive]:
+                if not o_.hide_render:
+                    o_.hide_render = True
+                    hidden_.append(o_)
     if hasattr(im, "media_type"):  # Blender 5.x
         im.media_type = "VIDEO"
     im.file_format = "FFMPEG"
     r.filepath = j["out"]
     bpy.ops.render.render(animation=True)
+    for o_ in hidden_:
+        o_.hide_render = False
     # One line per finished job: the engine picks each file up as it lands.
     print(f"[scene3d] done {j['shot']} {scn.frame_end - scn.frame_start + 1} frames → {j['out']}", flush=True)
 `;

@@ -408,7 +408,9 @@ export function physicsReport(scene) {
         'moments: counted steps or strides, "slowly", "in one leap", how long getting up or sitting down takes. They ' +
         'must match exactly. Fix it yourself: re-time the 3D (update_scene3d) when the script is right, or rewrite ' +
         'the script wording with the cinematic-video-prompt-engineer skill when the 3D timing is right. Ask the user ' +
-        'only when the fix would change something they decided (a shot length, a cut, an action they asked for).',
+        'only when the fix would change something they decided (a shot length, a cut, an action they asked for). ' +
+        'A VIDEO take prompt never copies these numbers or the 3D\'s mechanics (heights, distances, pivots, step counts): ' +
+        'the 3D is symbolic, the video model performs the action its own natural way.',
     },
   };
 }

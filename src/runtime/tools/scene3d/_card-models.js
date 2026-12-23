@@ -12,7 +12,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { listScenes, readScene, writeScene, storyboardPath, scenePath } from './_store.js';
+import { listScenes, readScene, writeScene, storyboardPath, storyScenesOf, scenePath } from './_store.js';
 import { readModel, writeModel, modelStamps } from './_models.js';
 import { projectRoot } from '../../state/doc-root.js';
 import { readObject } from '../../state/object-registry.js';
@@ -20,14 +20,16 @@ import { readLocation } from '../../state/location-registry.js';
 import { readCharacter } from '../../state/character-registry.js';
 import { readDocJson } from '../../state/project-paths.js';
 
-function _storyScene(scene) {
+/** The story and the story scenes this 3D scene covers (a sequence's world:
+ *  several scenes, several places). */
+function _storyScenes(scene) {
   const ref = scene?.storyboard;
-  if (!ref?.id) return { sb: null, sc: null };
+  if (!ref?.id) return { sb: null, scs: [] };
   try {
     const sb = readDocJson(storyboardPath(ref.id));
-    return { sb, sc: (sb.scenes || []).find((s) => s?.id === ref.sceneId) || null };
+    return { sb, scs: storyScenesOf(scene, sb) };
   } catch {
-    return { sb: null, sc: null };
+    return { sb: null, scs: [] };
   }
 }
 
@@ -66,9 +68,19 @@ export function applyCardModels(scene) {
     }
   }
   if (pv?.id && _syncPhotoShots(scene)) changed = true;
-  const { sb, sc } = _storyScene(scene);
-  if (sb && sc) {
-    for (const id of _locationIds(sb, sc)) {
+  const { sb, scs } = _storyScenes(scene);
+  // Every other place of the sequence stands in the same world as a prop
+  // linked to its card (`locationId`): it follows the card's set too.
+  for (const p of _props(scene)) {
+    const lid = typeof p.locationId === 'string' && p.locationId.trim() ? p.locationId.trim() : null;
+    const m = lid ? _usable(readLocation(lid)?.model) : null;
+    if (m && p.model !== m) { p.model = m; changed = true; }
+  }
+  const placedAsProps = new Set(_props(scene).map((p) => p.locationId).filter(Boolean));
+  if (sb && scs.length) {
+    // The main set: the first place of the sequence not already a prop.
+    for (const id of scs.flatMap((sc) => _locationIds(sb, sc))) {
+      if (placedAsProps.has(id)) continue;
       const m = _usable(readLocation(id)?.model);
       if (!m) continue;
       scene.set = scene.set || {};
@@ -320,15 +332,17 @@ export function scenesInSet(modelId, locationId) {
     let scene = null;
     try { scene = readScene(s.id); } catch { continue; }
     if (!scene || scene.cardPreview) continue;
-    const { sb, sc } = _storyScene(scene);
+    const { sb, scs } = _storyScenes(scene);
     const here = scene.set?.model === modelId
-      || (locationId && sb && sc && _locationIds(sb, sc).includes(locationId));
+      || _props(scene).some((p) => p.model === modelId || (locationId && p.locationId === locationId))
+      || (locationId && sb && scs.some((sc) => _locationIds(sb, sc).includes(locationId)));
     if (!here) continue;
     out.push({
       scene3dId: scene.id,
       name: scene.name || null,
       storyboardId: scene.storyboard?.id || null,
       storyboardSceneId: scene.storyboard?.sceneId || null,
+      ...(Array.isArray(scene.storyboard?.sceneIds) ? { storyboardSceneIds: scene.storyboard.sceneIds } : {}),
     });
   }
   return out;

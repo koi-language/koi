@@ -3,7 +3,7 @@
  * every shot's preview with Blender (clay by default, ~1-3 s per shot).
  */
 
-import { lockedSceneViolation } from './_story-timeline.js';
+import { lockedSceneViolation, syncStoryMontage } from './_story-timeline.js';
 import { physicsReport } from './_physics.js';
 import { resolveImpacts } from './_ragdoll.js';
 import { normalizeScene, readScene, writeScene, renderScene, summarize, buildReview, cleanId, timingReport } from './_store.js';
@@ -55,6 +55,7 @@ export default {
     stampSources(scene);
     applyCardModels(scene); // the cards' models, always
     writeScene(scene);
+    syncStoryMontage(scene);
     let failed = [];
     if (params.render !== false) {
       try {

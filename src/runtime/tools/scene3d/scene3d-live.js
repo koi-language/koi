@@ -14,7 +14,8 @@ import os from 'os';
 import net from 'net';
 import path from 'path';
 import { spawn } from 'child_process';
-import { readScene, writeScene, normalizeScene, renderScene, renderDir, cleanId, syncLinks, storyboardPath, stripPlan, finishStrip } from './_store.js';
+import crypto from 'crypto';
+import { readScene, writeScene, normalizeScene, renderScene, renderDir, cleanId, syncLinks, storyboardPath, stripPlan, finishStrip, lookToPng } from './_store.js';
 import { stampSources, refreshPrevizFlags } from './_previz-sync.js';
 import { channel } from '../../io/channel.js';
 import { ensureBlender, builderScriptPath, liveSurfaceLib } from './_blender.js';
@@ -34,7 +35,7 @@ const _sessions = new Map(); // "<sceneId>#<slot>" → { proc, port, ctl }
 function _ctlLink(s, sceneId) {
   if (s.ctl) return s.ctl;
   const sock = net.createConnection({ host: '127.0.0.1', port: s.port });
-  const ctl = { sock, waiting: new Map(), pongAt: Date.now() }; // raw path → { shotId, plan }
+  const ctl = { sock, waiting: new Map(), pongAt: Date.now(), replies: new Map(), looks: new Map() }; // raw path → { shotId, plan }
   s.ctl = ctl;
   let buf = Buffer.alloc(0);
   sock.on('connect', () => sock.write(JSON.stringify({ cmd: 'ctl' }) + '\n'));
@@ -50,6 +51,16 @@ function _ctlLink(s, sceneId) {
       let m;
       try { m = JSON.parse(body.toString('utf8')); } catch { continue; }
       if (m.type === 'pong') ctl.pongAt = Date.now();
+      if ((m.type === 'exec_result' || m.type === 'anim_done') && ctl.replies.has(m.rid)) {
+        ctl.replies.get(m.rid)(m);
+        ctl.replies.delete(m.rid);
+        continue;
+      }
+      if (m.type === 'strip_done' && ctl.looks.has(m.out)) {
+        ctl.looks.get(m.out)(m);
+        ctl.looks.delete(m.out);
+        continue;
+      }
       if (m.type !== 'strip_done') continue;
       const w = ctl.waiting.get(m.out);
       if (!w) continue;
@@ -185,7 +196,7 @@ function _stop(sceneId, { park = true } = {}) {
   _sessions.delete(sceneId);
   try { s.ctl?.sock.destroy(); } catch { /* closed */ }
   if (park && s.proc.exitCode == null && !s.proc.killed) {
-    _parked.push({ proc: s.proc, port: s.port, log: s.log, addons: s.addons });
+    _parked.push({ proc: s.proc, port: s.port, log: s.log, addons: s.addons, sig: s.sig });
     while (_parked.length && _sessions.size + _parked.length > MAX_BLENDERS) _kill(_parked.shift().proc);
   } else {
     _kill(s.proc);
@@ -234,7 +245,10 @@ process.on('exit', () => {
 });
 
 /** Wait for a (re)built live session: its "live on" line, or a failure. */
-function _waitReady(proc, log, timeoutMs = 60000) {
+// A sequence is ONE world (every place, a minute of action): building it
+// takes seconds, not milliseconds. Pool reload + fresh start stay inside the
+// GUI's two-minute wait.
+function _waitReady(proc, log, timeoutMs = 75000) {
   return new Promise((resolve) => {
     let buf = '';
     const done = (r) => {
@@ -257,8 +271,21 @@ function _waitReady(proc, log, timeoutMs = 60000) {
   });
 }
 
-/** A parked Blender, rebuilt on [snap]; null when none could take it. */
-async function _fromPool(snap) {
+/** A parked Blender, rebuilt on [snap]; null when none could take it.
+ *  One parked with this very scene ([sig]: same content, same builder)
+ *  still holds it built: it is taken as it is, with no rebuild (a sequence's
+ *  world takes seconds to build; reopening it is then instant). */
+async function _fromPool(snap, sig) {
+  for (let i = _parked.length - 1; sig && i >= 0; i--) {
+    const p = _parked[i];
+    if (p.sig !== sig) continue;
+    _parked.splice(i, 1);
+    if (!_gone(p.proc) && (p.addons || '') === addonsSignature() && await _ping(p.port)) {
+      p.kept = true;
+      return p;
+    }
+    _kill(p.proc);
+  }
   while (_parked.length) {
     const p = _parked.pop(); // the most recent: its shaders are the freshest
     if (_gone(p.proc)) continue;
@@ -275,7 +302,7 @@ async function _fromPool(snap) {
     }
     // A reload takes well under a second: one that has not answered in 10 s
     // is not coming (a deaf process) — a fresh Blender beats a frozen stage.
-    const ready = _waitReady(p.proc, p.log, 10000);
+    const ready = _waitReady(p.proc, p.log, 40000);
     // `ready` bounds the whole attempt: a process too frozen to take the
     // request must not leave this waiting forever (the GUI's start times out).
     const sock = net.createConnection({ host: '127.0.0.1', port: p.port }, () => {
@@ -389,7 +416,7 @@ async function _addCamera(params) {
   return { success: true, shotId: newId, pushedMs: grow };
 }
 
-export default {
+const liveTool = {
   type: 'scene3d_live',
   intent: 'scene3d_live',
   description: 'Internal (GUI live 3D viewer): start / stop the live Blender viewport session of a scene. start → { port }.',
@@ -416,6 +443,44 @@ export default {
     if (params?.op === 'add_camera') return _addCamera(params);
     const scene = readScene(id);
     if (!scene) return { success: false, error: `scene3d_live: no scene "${params?.id}".` };
+    // A change that only adds / rewrites Blender layers (scene.blender) is
+    // run in the open Blender as it is: no rebuild, on screen at once.
+    const live = _sessions.get(key);
+    if (live?.ready && live.scene && !_gone(live.proc)) {
+      const hot = _hotDelta(live.scene, scene);
+      if (hot) {
+        const layers = hot.layers;
+        const dir_ = renderDir(id);
+        const snap_ = path.join(dir_, `.snapshot-live-${process.pid}-${key.split("#")[1]}.json`);
+        const body_ = JSON.stringify(withDialogueSpeech(scene));
+        fs.writeFileSync(snap_, body_, 'utf8');
+        const ctl = _ctlLink(live, id);
+        if (hot.anim) {
+          // Actions / timing changed: THIS world is re-animated (no rebuild).
+          const t0 = Date.now();
+          const rid = `a${++_rid}`;
+          const r = await new Promise((resolve) => {
+            const t = setTimeout(() => { ctl.replies.delete(rid); resolve({ ok: false, error: 'timeout' }); }, 60000);
+            ctl.replies.set(rid, (m) => { clearTimeout(t); resolve(m); });
+            ctl.sock.write(JSON.stringify({ cmd: 'anim', rid, scene: snap_ }) + '\n');
+          });
+          if (r.ok) {
+            live.sig = crypto.createHash('sha1').update(builderScriptPath()).update(body_).digest('hex');
+            live.scene = scene;
+            channel.log('scene3d', `live ${key}: re-animated in place, no rebuild (${Date.now() - t0} ms)`);
+            return _started(key, id, scene, live.port, liveSurfaceLib());
+          }
+          channel.log('scene3d', `live ${key}: hot re-animation failed (${r.error}), rebuilding`);
+        } else {
+        if (hot.shots.length) ctl.sock.write(JSON.stringify({ cmd: 'hot_shots', shots: withDialogueSpeech(scene).shots.filter((x) => hot.shots.includes(x.id)) }) + '\n');
+        if (layers.length) ctl.sock.write(JSON.stringify({ cmd: 'exec_layers', layers, errfile: path.join(dir_, 'blender-layers.json') }) + '\n');
+        live.sig = crypto.createHash('sha1').update(builderScriptPath()).update(body_).digest('hex');
+        live.scene = scene;
+        channel.log('scene3d', `live ${key}: in place, no rebuild (${hot.shots.length} camera(s), ${layers.length} layer(s))`);
+        return _started(key, id, scene, live.port, liveSurfaceLib());
+        }
+      }
+    }
     _stop(key); // a fresh start always reflects the scene as saved now (its Blender is reused)
     // Timelines made before live 3D still point at pre-rendered proxies:
     // repoint them to the live shot (cheap, idempotent).
@@ -425,11 +490,13 @@ export default {
     const dir = renderDir(id);
     fs.mkdirSync(dir, { recursive: true });
     const snap = path.join(dir, `.snapshot-live-${process.pid}-${key.split("#")[1]}.json`);
-    fs.writeFileSync(snap, JSON.stringify(withDialogueSpeech(scene)), 'utf8');
-    const reused = await _fromPool(snap);
+    const body = JSON.stringify(withDialogueSpeech(scene));
+    fs.writeFileSync(snap, body, 'utf8');
+    const sig = crypto.createHash('sha1').update(builderScriptPath()).update(body).digest('hex');
+    const reused = await _fromPool(snap, sig);
     if (reused) {
-      channel.log('scene3d', `live ${key}: reused a pooled Blender`);
-      _sessions.set(key, { proc: reused.proc, port: reused.port, log: reused.log, addons: reused.addons });
+      channel.log('scene3d', `live ${key}: reused a pooled Blender${reused.kept ? ' (scene already built)' : ''}`);
+      _sessions.set(key, { proc: reused.proc, port: reused.port, log: reused.log, addons: reused.addons, sig, scene });
       return _started(key, id, scene, reused.port, surfaceLib);
     }
     // A slot of the Blender pool, held until this process exits.
@@ -448,7 +515,7 @@ export default {
       ...(surfaceLib ? ['--surface-lib', surfaceLib] : []),
     ], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...addonsEnv() } });
     const log = { tail: '' };
-    _sessions.set(key, { proc, port, log, addons: addonsSignature() });
+    _sessions.set(key, { proc, port, log, addons: addonsSignature(), sig, scene });
     release.launched();
     proc.once('error', release);
     proc.on('exit', (code, signal) => {
@@ -477,6 +544,124 @@ export default {
     return _started(key, id, scene, port, surfaceLib);
   },
 };
+export default liveTool;
+
+// What only a shot's camera is: changed in place by rebuilding that camera.
+const _CAM_KEYS = ['camera', 'keyframes', 'move', 'camWindow', 'preview', 'sourceSig'];
+
+/**
+ * What changed from [prev] to [next] that the open Blender can take IN
+ * PLACE: { shots: ids whose camera changed, layers: Blender layers added or
+ * rewritten } (both empty = nothing to do). null = a rebuild is needed (the
+ * action, the cast, the set, a layer removed…).
+ */
+function _hotDelta(prev, next) {
+  const camless = (sh) => JSON.stringify(Object.fromEntries(Object.entries(sh).filter(([k]) => !_CAM_KEYS.includes(k))));
+  // What the open world is MADE of (the set itself, its light, the style): a
+  // change there rebuilds. Actions, timing, shots, the cast and the props are
+  // done in the open Blender (`anim`: a changed prop / character is built
+  // again alone, then what moves is re-animated).
+  const rest = (sc) => JSON.stringify({
+    ...sc, blender: undefined, updatedAt: undefined, shots: undefined, actions: undefined, durationMs: undefined,
+    characters: undefined, props: undefined, set: sc.set ? { ...sc.set, props: undefined } : sc.set,
+    aspect: undefined, resolution: undefined,
+  });
+  if (rest(prev) !== rest(next)) return null;
+  const lsig = (l) => `${JSON.stringify(l.anchor || null)}|${l.code}`;
+  const before = new Map((prev.blender || []).map((l) => [l.id, lsig(l)]));
+  const after = new Map((next.blender || []).map((l) => [l.id, lsig(l)]));
+  for (const id of before.keys()) if (!after.has(id)) return null;
+  const layers = (next.blender || []).filter((l) => before.get(l.id) !== lsig(l)).map((l) => ({ id: l.id, code: l.code, ...(l.anchor ? { anchor: l.anchor } : {}) }));
+  const ps = prev.shots || [], ns = next.shots || [];
+  let anim = JSON.stringify(prev.actions || []) !== JSON.stringify(next.actions || [])
+    || JSON.stringify(prev.characters || []) !== JSON.stringify(next.characters || [])
+    || JSON.stringify(prev.set?.props || prev.props || []) !== JSON.stringify(next.set?.props || next.props || [])
+    || (prev.durationMs || 0) !== (next.durationMs || 0) || ps.length !== ns.length
+    // A new frame shape: every camera frames again (done with the animation pass).
+    || JSON.stringify(prev.resolution || null) !== JSON.stringify(next.resolution || null);
+  const shots = [];
+  for (let i = 0; !anim && i < ns.length; i++) {
+    if (ps[i].id !== ns[i].id || camless(ps[i]) !== camless(ns[i])) { anim = true; break; }
+    const cam = (sh) => JSON.stringify([sh.camera, sh.keyframes, sh.move, sh.camWindow]);
+    if (cam(ps[i]) !== cam(ns[i])) shots.push(ns[i].id);
+  }
+  return { shots, layers, anim };
+}
+
+let _rid = 0;
+
+/** The open main session of a scene, started when there is none. */
+async function _liveSession(sceneId, start) {
+  const id = cleanId(sceneId);
+  let s = _sessions.get(`${id}#main`);
+  if (!(s?.ready && !_gone(s.proc))) {
+    const r = await start({ op: 'start', id });
+    if (!r?.success && r?.port == null) throw new Error(r?.error || 'could not open the scene in Blender');
+    s = _sessions.get(`${id}#main`);
+  }
+  if (!s) throw new Error('no live Blender for this scene');
+  return s;
+}
+
+/**
+ * Run Python in the scene's OPEN Blender (opened if needed): the agent's
+ * direct hand, like a Blender MCP. Returns { out, error }. Nothing rebuilds.
+ */
+export async function liveExec(sceneId, code, { timeoutMs = 60000 } = {}) {
+  // Opening the session is bounded too: a start stuck behind the stage's own
+  // restart once held an agent's call for many minutes (22/12/2026).
+  let s;
+  try {
+    s = await Promise.race([
+      _liveSession(sceneId, (p) => liveTool.execute(p)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('the scene\'s Blender did not open in time')), timeoutMs)),
+    ]);
+  } catch (e) {
+    return { out: '', error: e.message };
+  }
+  const ctl = _ctlLink(s, cleanId(sceneId));
+  const rid = `x${++_rid}`;
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { ctl.replies.delete(rid); resolve({ out: '', error: 'Blender did not answer in time' }); }, timeoutMs);
+    ctl.replies.set(rid, (m) => { clearTimeout(t); resolve({ out: m.out || '', error: m.error || null }); });
+    ctl.sock.write(JSON.stringify({ cmd: 'exec', rid, code }) + '\n');
+  });
+}
+
+/**
+ * Frames of a shot from the OPEN Blender, side by side in one PNG: what the
+ * agent looks at after a change (no separate render, no rebuild).
+ */
+export async function liveLook(sceneId, shotId, times, { w, h, timeoutMs = 60000 } = {}) {
+  const id = cleanId(sceneId);
+  const s = await _liveSession(id, (p) => liveTool.execute(p));
+  if (!w || !h) { // the scene's own frame shape (a 9:16 scene looks 9:16), long side 640
+    const r = s.scene?.resolution || readScene(id)?.resolution || {};
+    const a = (r.width || 16) / (r.height || 9);
+    [w, h] = a >= 1 ? [640, Math.round(640 / a / 2) * 2] : [Math.round(640 * a / 2) * 2, 640];
+  }
+  const ctl = _ctlLink(s, id);
+  const dir = renderDir(id);
+  const raw = path.join(dir, `.look-${shotId}-${Date.now()}.rgba`);
+  const done = await new Promise((resolve) => {
+    const t = setTimeout(() => { ctl.looks.delete(raw); resolve(null); }, timeoutMs);
+    ctl.looks.set(raw, (m) => { clearTimeout(t); resolve(m); });
+    ctl.sock.write(JSON.stringify({ cmd: 'look', shot: shotId, out: raw, times, w, h }) + '\n');
+  });
+  if (!done || done.skipped || !fs.existsSync(raw)) {
+    fs.rmSync(raw, { force: true });
+    throw new Error(done?.skipped ? `no shot "${shotId}" in the open scene` : 'Blender did not draw the frames in time');
+  }
+  // A fresh name each time (nothing shows a cached older look); older ones go.
+  for (const f of fs.readdirSync(dir)) if (f.startsWith(`look-${shotId}-`) && f.endsWith('.png')) fs.rmSync(path.join(dir, f), { force: true });
+  const png = path.join(dir, `look-${shotId}-${Date.now()}.png`);
+  try {
+    await lookToPng(raw, png, w, h, times.length);
+  } finally {
+    fs.rmSync(raw, { force: true });
+  }
+  return png;
+}
 
 function _started(key, id, scene, port, surfaceLib) {
   const session = _sessions.get(key);
@@ -506,7 +691,19 @@ const _LIVE_LOG = path.join(os.tmpdir(), 'braxil-scene3d-live.log');
 function _liveLog(port, d) {
   try {
     try { if (fs.statSync(_LIVE_LOG).size > 4e6) fs.truncateSync(_LIVE_LOG, 0); } catch { /* none yet */ }
-    const text = String(d).split('\n').filter((l) => l && !l.startsWith('[live-perf]')).map((l) => `${port} ${l}`).join('\n');
+    const text = String(d).split('\n').filter((l) => l && l.trim() !== '[live-perf]').map((l) => `${port} ${l}`).join('\n');
     if (text) fs.appendFileSync(_LIVE_LOG, text + '\n');
   } catch { /* best-effort */ }
+}
+
+/** The open session already shows [scene] (its Blender did the change itself). */
+export function markLiveScene(sceneId, scene) {
+  const s = _sessions.get(`${cleanId(sceneId)}#main`);
+  if (s) s.scene = JSON.parse(JSON.stringify(scene));
+}
+
+/** Is the scene open in a ready live Blender (the stage)? */
+export function hasLiveSession(sceneId) {
+  const s = _sessions.get(`${cleanId(sceneId)}#main`);
+  return !!(s?.ready && !_gone(s.proc));
 }

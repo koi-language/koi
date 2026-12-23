@@ -76,9 +76,9 @@ export async function applyMasterEditMode(savedImages, refPathsIn, action, agent
   }
 }
 
-// The user's image edit mode (chat options, `imageEditMode` in ~/.koi/config.json, owned by
-// koi-cli's config-manager.js): 'master' (default) or 'normal'. Read per call so a change in the
-// chat options applies to the very next edit.
+// The user's image edit mode (global, Settings → General, `imageEditMode` in ~/.koi/config.json, owned by
+// koi-cli's config-manager.js): 'master' (default) or 'normal'. Read per call so a change in
+// Settings applies to the very next edit.
 export function imageEditMode() {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.koi', 'config.json'), 'utf8'));

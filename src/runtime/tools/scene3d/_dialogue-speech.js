@@ -11,7 +11,7 @@
  * the scene file keeps only what the agent wrote.
  */
 import fs from 'fs';
-import { storyboardPath } from './_store.js';
+import { storyboardPath, storyScenesOf } from './_store.js';
 import { readDocJson } from '../../state/project-paths.js';
 
 // The subtitle parser's speaker label (previz_subtitles.dart utterances):
@@ -60,8 +60,9 @@ function _storyShots(scene) {
     if (!fs.existsSync(fp)) return null;
     const sb = readDocJson(fp);
     const idx = new Map();
+    const mine = new Set(storyScenesOf(scene, sb).map((sc) => sc.id));
     for (const sc of sb?.scenes || []) {
-      if (scene.storyboard.sceneId && sc?.id !== scene.storyboard.sceneId) continue;
+      if (mine.size && !mine.has(sc?.id)) continue;
       for (const sh of sc?.shots || []) if (sh && typeof sh.id === 'string') idx.set(sh.id, sh);
     }
     return idx;
@@ -85,6 +86,29 @@ function _castOf(scene, speaker) {
 /** The scene as the builder gets it: `speak` added from the story's lines
  *  where a shot has none. Returns `scene` itself when nothing is added. */
 export function withDialogueSpeech(scene) {
+  return _withStoryScenes(_speech(scene));
+}
+
+/** Each shot tagged with the story scene it films (`storyScene`), for the
+ *  builder only (never saved): a scene3d is a whole sequence, and the
+ *  stage's overview frames the people of the scene under the playhead. */
+function _withStoryScenes(scene) {
+  const id = scene?.storyboard?.id;
+  if (!id || !Array.isArray(scene.shots)) return scene;
+  try {
+    const fp = storyboardPath(id);
+    if (!fs.existsSync(fp)) return scene;
+    const sb = readDocJson(fp);
+    const of = new Map();
+    for (const sc of sb?.scenes || []) for (const sh of sc?.shots || []) if (sh?.id) of.set(sh.id, sc.id);
+    if (!of.size) return scene;
+    return { ...scene, shots: scene.shots.map((sh) => (of.has(sh?.storyboardShotId) ? { ...sh, storyScene: of.get(sh.storyboardShotId) } : sh)) };
+  } catch {
+    return scene;
+  }
+}
+
+function _speech(scene) {
   const story = _storyShots(scene);
   if (!story || !Array.isArray(scene.shots)) return scene;
   const speaks = (scene.actions || []).filter((a) => a?.type === 'speak' || a?.type === 'talk');
@@ -139,7 +163,7 @@ export function withDialogueSpeech(scene) {
  * before the shots' windows change. Returns how many were added.
  */
 export function persistDialogueSpeech(scene) {
-  const out = withDialogueSpeech(scene);
+  const out = _speech(scene);
   if (out === scene) return 0;
   const n = out.actions.length - (scene.actions || []).length;
   scene.actions = out.actions;
