@@ -768,7 +768,10 @@ function _gc(scene) {
     // A take's reference (what was sent to the video model, joined from the
     // bakes): the generated video and its info panel point at it for good.
     // "take" is no shot id, so the next clean-up deleted it right away.
-    if (f.startsWith('take-')) continue;
+    // Same for the rest of what a take sent: the speakers' voice sample, the
+    // timeline voice and the neighbouring clips' cuts (their info panel
+    // showed no voice: user, 23/12/2026).
+    if (/^(take|voices|voice|before|after)-/.test(f)) continue;
     const m = /^(.+?)-([0-9a-f]{10})/.exec(f);
     if (!m) continue;
     if (!ids.has(m[1])) { fs.rmSync(path.join(dir, f), { force: true }); continue; }

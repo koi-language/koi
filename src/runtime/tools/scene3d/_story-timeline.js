@@ -674,7 +674,10 @@ export function applyStoryTimelineEdits(tl) {
     for (const c of clips) {
       const t = c.track || 'V1';
       const end = byTrack.get(t) ?? 0;
-      const gap = Math.max(0, Math.round(c.startMs - end));
+      // Under a frame and a bit is rounding between clips, not a gap: it
+      // flipped on every save and rewrote the timeline each time.
+      const raw = Math.round(c.startMs - end);
+      const gap = raw >= 40 ? raw : 0;
       if ((Number(c.scene3d.gapBeforeMs) || 0) !== gap) changed = true;
       if (gap > 0) c.scene3d.gapBeforeMs = gap; else delete c.scene3d.gapBeforeMs;
       gaps.set(c.id, gap);

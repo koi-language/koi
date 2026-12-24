@@ -10,6 +10,23 @@
 import { readScene, writeScene, cleanId } from './_store.js';
 import { liveExec, liveLook, markLiveScene } from './scene3d-live.js';
 
+// Inspection budget (user, 23/12/2026: a 5-shot ending took 30+ min, 53
+// calls printing angles and positions). Code that only reads (no layer saved,
+// no look) is counted per scene; a pause of IDLE_MS starts a new request.
+// Past WARN the result says to stop; past MAX it is refused.
+const PROBE_WARN = 6;
+const PROBE_MAX = 12;
+const PROBE_IDLE_MS = 5 * 60_000;
+const _probes = new Map(); // scene id → { n, at }
+
+function _countProbe(id) {
+  const now = Date.now();
+  const p = _probes.get(id);
+  const n = p && now - p.at < PROBE_IDLE_MS ? p.n + 1 : 1;
+  _probes.set(id, { n, at: now });
+  return n;
+}
+
 export default {
   type: 'blender_live',
   intent: 'blender_live',
@@ -39,6 +56,19 @@ export default {
     if (!scene) return { success: false, error: `blender_live: no scene "${params?.id}".` };
     const out = { success: true };
     const code = typeof params.code === 'string' && params.code.trim() ? params.code : null;
+    const probeOnly = code && !(params.layer && params.layer.id) && !params.look;
+    if (probeOnly) {
+      const n = _countProbe(id);
+      if (n > PROBE_MAX) {
+        return {
+          success: false,
+          error: `blender_live: inspection budget spent (${n - 1} read-only runs on this scene in a row). ` +
+            'Stop measuring numbers. Judge the shots by LOOKING (look: { shot }), fix what is plainly wrong with ONE ' +
+            'update_scene3d, then report to the user what is done and what is still off.',
+        };
+      }
+      if (n > PROBE_WARN) out.budget = `${n}/${PROBE_MAX} read-only runs used: stop probing numbers, look at the frames and finish.`;
+    }
     if (code) {
       const r = await liveExec(id, code);
       out.output = r.out;

@@ -1849,13 +1849,16 @@ def build_block_figure(c, idx):
     # its shoe planted on the floor (see _ground_feet).
     shoe_h = {"boots": 0.11, "shoes": 0.07, "sneakers": 0.075, "sandals": 0.04, "bare": 0.045}.get(shoe_kind, 0.11)
     shoe_m = M("shoes", shoe_c, 0.5)
-    feet, legs = [], []
+    feet, legs, shins = [], [], []
     for side, sx in (("L", -1), ("R", 1)):
         fob = empty(f"{cid}_boot{side}", K(sx * LEG_X, 0, 0), hips)
         instance("toyfoot", f"{cid}_bootm{side}", K(sx * LEG_X, 0.03, shoe_h / 2), K(0.14, 0.25, shoe_h), shoe_m, fob)
         feet.append((fob, sx * LEG_X * k))
         legs.append(instance("toyblock", f"{cid}_leg{side}", K(sx * LEG_X, 0, 0.45), K(0.14, 0.14, 0.6), leg_m, hips))
-    parts = {"root": root, "hips": hips, "neck": neck, "foot": foot, "feet": feet, "legs": legs, "shoe_top": shoe_h}
+        # The lower leg, shown only while seated (the knee bends then).
+        shins.append(instance("toyblock", f"{cid}_shin{side}", K(sx * LEG_X, 0, 0.2), K(0.001, 0.001, 0.001), leg_m, hips))
+    parts = {"root": root, "hips": hips, "neck": neck, "foot": foot, "feet": feet, "legs": legs, "shins": shins,
+             "shoe_top": shoe_h}
     # The face: round eyes (which way it looks) and brows: what the figure
     # feels (see FACES / _set_face). Printed ON the head like a toy figure's
     # (user rule, 19/12/2026): flush with it, never sticking out. NO mouth:
@@ -2373,6 +2376,15 @@ def _set_pose(ch, pose, side=None):
                 # shoulder; its elbow bend is moulded in.
                 v = (v[0], 0, 0) if joint == "shoulder" else (0, 0, 0)
             ch[f"{joint}{s}"].rotation_euler = (R(v[0]), R(v[1]) * mirror, R(v[2]) * mirror)
+    if ch.get("rigid"):
+        # Rigid legs: no knee, and the two always together (see TOY_LEG).
+        both = sum(ch[f"hip{s}"].rotation_euler.x for s in ("L", "R")) / 2
+        for s in ("L", "R"):
+            ch[f"hip{s}"].rotation_euler = (both, 0, 0)
+            ch[f"knee{s}"].rotation_euler = (0, 0, 0)
+        ch["legmode"] = "seat" if name in RIGID_SEATED else "floor"
+        if name in RIGID_LEG_DIR:  # rising keeps the side they fold to
+            ch["legdir"] = RIGID_LEG_DIR[name]
     if ch.get("rigid") and name in RIGID_SINK:
         hips.location.z = RIGID_SINK[name] * k
     if ch.get("rigid") and name in RIGID_SINK:
@@ -2382,47 +2394,88 @@ def _set_pose(ch, pose, side=None):
     ch["pose"] = name
 
 
+# A toy figure's leg is ONE rigid piece with its shoe (no knee, no ankle,
+# never stretched), hinged only at the hip, and BOTH legs always share one
+# angle (user rule, 23/12/2026): standing, walking or running they hang
+# straight; sitting, crouching or kneeling they fold together.
+TOY_LEG = 0.82  # hip pivot (trunk's lower end) to the sole, m for 1.75 m
+TOY_THIGH = 0.42  # hip pivot to knee, only used seated (the one bend allowed)
+# Which way the legs swing to reach the floor in a low pose: +1 fwd, -1 back.
+RIGID_LEG_DIR = {"kneeling": -1, "kneeling_both": -1, "crouching": 1, "sitting_ground": 1}
+RIGID_SEATED = ("sitting", "riding", "driving")
+
+
 def _ground_feet(ch):
-    """Upright body: the boots stay PLANTED on the floor under the body (flat,
-    facing where the figure faces) whatever the trunk does: crouching tips
-    the trunk forward over them, it never swings them back. Each leg runs from
-    the trunk's lower end down into its boot. A body tipped over (lying) keeps
-    them stretched out along it."""
+    """Place the rigid legs (leg + shoe as one piece) from the hip pivot.
+    Upright and not on a seat: one angle for both legs, as small as lets the
+    soles reach the floor (straight down when standing). On a seat or with
+    the body tipped over: the pose's hip angle, the same on both sides."""
     feet = ch.get("feet")
     if not feet:
         return
     hips, k = ch["hips"], ch["k"]
     rot = hips.rotation_euler.to_quaternion()
     up = (rot @ Vector((0, 0, 1))).z
-    inv = rot.inverted()
-    if up > 0.7:
-        # The floor point under the hips, from the root frame into the hips' own.
-        floor = Vector((hips.location.x, hips.location.y, 0.0))
-        base = inv @ (floor - hips.location)
-        frot = inv
+    L = TOY_LEG * k
+    hip_a = (ch["hipL"].rotation_euler.x + ch["hipR"].rotation_euler.x) / 2 if "hipL" in ch else 0.0
+    if up > 0.7 and ch.get("legmode") != "seat":
+        pz = (hips.location + rot @ Vector((0.0, 0.0, -0.13 * k))).z
+        world = math.acos(max(-1.0, min(1.0, pz / L))) * ch.get("legdir", 1)
+        a = world - hips.rotation_euler.x
     else:
-        base = Vector((0.0, 0.0, -0.95 * k))
-        frot = Quaternion()
+        a = hip_a
+    R = Matrix.Rotation(a, 3, "X")
+    d = R @ Vector((0.0, 0.0, -1.0))
+    eul = R.to_euler("XYZ")
+    sole = (ch.get("shoe_top", 0.11) - 0.02) * k  # the shoe's part of the leg
+    ll = L - sole  # the leg down into its shoe
+    # A layer may have deleted a piece (a dead reference would make every
+    # hot re-animation fail and rebuild the whole scene): those are skipped.
+    def _alive(ob):
+        try:
+            ob.name
+            return True
+        except ReferenceError:
+            return False
     legs = ch.get("legs") or []
+    shins = ch.get("shins") or []
+    if not all(_alive(x) for x in legs):
+        legs = []
+    if not all(_alive(x) for x in shins):
+        ch["shins"] = shins = []
+    seated = ch.get("legmode") == "seat" and up > 0.7 and len(shins) == len(feet) == len(legs)
+    if seated:
+        # Seated (user rule, 23/12/2026): the ONE case a knee bends, both
+        # legs alike. The thigh follows the hip; the lower leg hangs
+        # straight down from the knee to the floor (or as far as it goes).
+        TH = TOY_THIGH * k
+        kz = (hips.location + rot @ (Vector((0.0, 0.0, -0.13 * k)) + d * TH)).z
+        L2 = max(sole + 0.05 * k, min(L - TH + 0.1 * k, kz))
+        Rs = Matrix.Rotation(-hips.rotation_euler.x, 3, "X")  # straight down in the world
+        ds = Rs @ Vector((0.0, 0.0, -1.0))
+        es = Rs.to_euler("XYZ")
     for i, (fob, xoff) in enumerate(feet):
-        fpos = base + frot @ Vector((xoff, 0.0, 0.0))
-        fob.location = fpos
-        fob.rotation_euler = frot.to_euler("XYZ")
-        if i >= len(legs):
-            continue
-        leg = legs[i]
         top = Vector((xoff, 0.0, -0.13 * k))  # just inside the trunk's lower end (-0.15)
-        bottom = fpos + frot @ Vector((0.0, 0.0, (ch.get("shoe_top", 0.11) - 0.02) * k))  # into the shoe
-        span = top - bottom
-        length = span.length
-        if length < 0.12 * k:  # crouched / kneeling: no room for a leg
-            leg.scale = (0.001, 0.001, 0.001)
-            leg.location = top
-            leg.rotation_euler = (0, 0, 0)
+        if seated:
+            knee = top + d * TH
+            fob.location = knee + ds * L2
+            fob.rotation_euler = es
+            legs[i].scale = (0.14 * k, 0.14 * k, TH + 0.035 * k)
+            legs[i].location = top + d * (TH / 2)
+            legs[i].rotation_euler = eul
+            shins[i].scale = (0.14 * k, 0.14 * k, L2 - sole + 0.035 * k)
+            shins[i].location = knee + ds * ((L2 - sole) / 2)
+            shins[i].rotation_euler = es
             continue
-        leg.scale = (0.14 * k, 0.14 * k, length)
-        leg.location = (top + bottom) / 2
-        leg.rotation_euler = Vector((0, 0, 1)).rotation_difference(span.normalized()).to_euler("XYZ")
+        fob.location = top + d * L
+        fob.rotation_euler = eul
+        if i < len(legs):
+            legs[i].scale = (0.14 * k, 0.14 * k, ll)
+            legs[i].location = top + d * (ll / 2)
+            legs[i].rotation_euler = eul
+        if i < len(shins):
+            shins[i].scale = (0.001, 0.001, 0.001)
+            shins[i].location = top
 
 
 def _key_pose(ch, frame):
@@ -2432,7 +2485,11 @@ def _key_pose(ch, frame):
     for fob, _base in ch.get("feet") or ():
         key(fob, "location", frame)
         key(fob, "rotation_euler", frame)
-    for leg in ch.get("legs") or ():
+    for leg in (ch.get("legs") or []) + (ch.get("shins") or []):
+        try:
+            leg.name
+        except ReferenceError:
+            continue  # deleted by a layer
         key(leg, "location", frame)
         key(leg, "scale", frame)
         key(leg, "rotation_euler", frame)
@@ -4336,6 +4393,12 @@ def _show_place(sid):
     w_ = (PLACE_LIGHT.get(k) or {}).get("world")
     if w_ is not None and scn.world is not w_:
         scn.world = w_
+    # Live: the stage must draw the place it now shows (a frame drawn just
+    # before the switch left it black: user, 23/12/2026).
+    lv_ = globals().get("LIVE")
+    if isinstance(lv_, dict):
+        lv_["dirty"] = max(lv_.get("dirty", 0), 2)
+        lv_["place_at"] = time.time()
 
 
 
@@ -5657,7 +5720,10 @@ if args.live:
         if cam is None or not who:
             return who
         tob = bpy.data.objects.get(f"cam_target_{sid}")
-        p = (tob or cam).matrix_world.translation
+        try:
+            p = (tob or cam).matrix_world.translation
+        except ReferenceError:  # the camera was deleted (shot removed)
+            return who
         flat = lambda v: Vector((v.x, v.y, 0.0))
         d = {cid: (flat(CHARS[cid]["root"].matrix_world.translation) - flat(p)).length for cid in who}
         if min(d.values()) > 15.0:
@@ -8550,6 +8616,18 @@ if args.live:
                 apply_shot_light(_by_id[lit])
             _show_place(lit)  # only the place this shot is filmed in
             LIVE["place_lent"] = False
+            # A place shown for the first time compiles its shaders in the
+            # background: EEVEE draws it black meanwhile, and nothing drew it
+            # again once they were ready, so the stage stayed dark (user,
+            # 23/12/2026). Redraw while they compile and once more after.
+            try:
+                busy_ = bpy.app.is_job_running("SHADER_COMPILATION")
+            except Exception:
+                busy_ = False
+            if busy_:
+                LIVE["shaders_at"] = now
+            if busy_ or now - LIVE.get("shaders_at", 0.0) < 0.6 or now - LIVE.get("place_at", 0.0) < 0.6:
+                LIVE["dirty"] = max(LIVE.get("dirty", 0), 1)
             if LIVE.get("rec"):
                 _rec_step(now)
             elif stage_on:

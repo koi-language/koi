@@ -388,6 +388,104 @@ async function _takeVoice(tl, sceneId, startMs, takeMs) {
   return { path: out, clips: parts.length };
 }
 
+/** The VOICE of everyone who speaks in a take (on screen or as a voice-over),
+ *  taken from finished video already on the timeline where that character
+ *  speaks: one sample per speaker, joined (a short silence between them) into
+ *  one wav the video model gets as `referenceAudio`, so the voice never
+ *  changes from one take to the next (user, 23/12/2026: Salvatore's
+ *  voice-over came out with another voice). Null when nobody speaks or no
+ *  finished clip holds a line of theirs. */
+const VOICE_SAMPLE_MAX_MS = 8000;
+export async function _voiceRef(tl, scene, windows) {
+  const end = (a) => (Number.isFinite(a.endMs) ? a.endMs : (a.startMs || 0) + (a.durationMs || 0));
+  const inTake = (a) => windows.some(([s0, e0]) => (a.startMs || 0) < e0 && end(a) > s0);
+  const speaks = (sc) => (sc?.actions || []).filter((a) => String(a.type || '').toLowerCase() === 'speak' && a.character
+    && String(a.text || '').trim());
+  // One person across scenes (each scene has its own character ids): their card, else their name.
+  const personOf = (sc, id) => {
+    const ch = (sc?.characters || []).find((c) => c.id === id);
+    return String(ch?.characterId || ch?.name || id).toLowerCase();
+  };
+  const speakers = [];
+  for (const a of speaks(scene)) {
+    if (!inTake(a)) continue;
+    const key = personOf(scene, a.character);
+    if (!speakers.some((x) => x.key === key)) {
+      const ch = (scene.characters || []).find((c) => c.id === a.character);
+      speakers.push({ key, name: String(ch?.name || a.character), characterId: ch?.characterId || null, line: a.text });
+    }
+  }
+  if (!speakers.length) return null;
+  // Every finished clip on the timeline, from any 3D scene, with its scene window.
+  const scenes = new Map([[scene.id, scene]]);
+  const sceneOf = (id) => {
+    if (!scenes.has(id)) { try { scenes.set(id, readScene(id)); } catch { scenes.set(id, null); } }
+    return scenes.get(id);
+  };
+  const done = (tl.clips || [])
+    .filter((c) => /^V\d+$/.test(String(c.track || '')) && c.path && !isLivePath(c.path) && fs.existsSync(c.path)
+      && c.scene3d?.sceneId)
+    .map((c) => {
+      const sc = sceneOf(c.scene3d.sceneId);
+      const sh = (sc?.shots || []).find((x) => x.id === c.scene3d.shotId);
+      if (!sh) return null;
+      const from = scene3dWindowStart(c, sh);
+      return { c, sc, from, to: from + c.durationMs };
+    })
+    .filter(Boolean);
+  const takeStart = Math.min(...windows.map((w) => w[0]));
+  const parts = [];
+  const missing = [];
+  for (const who of speakers) {
+    let best = null;
+    for (const d of done) {
+      for (const a of speaks(d.sc)) {
+        if (personOf(d.sc, a.character) !== who.key || (d.sc === scene && inTake(a))) continue;
+        const s0 = Math.max(a.startMs || 0, d.from);
+        const e0 = Math.min(end(a), d.to, s0 + VOICE_SAMPLE_MAX_MS);
+        const len = e0 - s0;
+        if (len < 1000) continue;
+        const dist = d.sc === scene ? Math.abs(s0 - takeStart) : 1e9;
+        if (!best || len > best.len + 300 || (Math.abs(len - best.len) <= 300 && dist < best.dist)) {
+          best = { len, dist, path: d.c.path, srcMs: (d.c.sourceInMs || 0) + (s0 - d.from), text: a.text };
+        }
+      }
+    }
+    if (best) parts.push({ ...best, character: who.name });
+    else {
+      const card = who.characterId ? readCharacter(who.characterId) : null;
+      missing.push({ character: who.name, characterId: who.characterId, voiceId: card?.voiceId || null,
+        ttsModel: card?.ttsModel || null, line: who.line });
+    }
+  }
+  if (!parts.length) return { path: null, voices: [], missing };
+  const GAP = 0.3;
+  const key = crypto.createHash('sha1').update(JSON.stringify(parts.map((x) => [x.path, x.srcMs, x.len]))).digest('hex').slice(0, 10);
+  const out = path.join(renderDir(scene.id), `voices-${key}.wav`);
+  const voices = [];
+  let t = 0;
+  for (const x of parts) {
+    voices.push({ character: x.character, fromSec: Math.round(t * 100) / 100, toSec: Math.round((t + x.len / 1000) * 100) / 100, says: x.text });
+    t += x.len / 1000 + GAP;
+  }
+  if (!fs.existsSync(out)) {
+    const args = ['-y'];
+    for (const x of parts) args.push('-ss', (x.srcMs / 1000).toFixed(3), '-t', (x.len / 1000).toFixed(3), '-i', x.path);
+    const chains = [];
+    const seq = [];
+    parts.forEach((_, i) => {
+      chains.push(`[${i}:a]aresample=48000,aformat=channel_layouts=stereo[a${i}]`);
+      if (i) { chains.push(`anullsrc=r=48000:cl=stereo,atrim=0:${GAP}[g${i}]`); seq.push(`[g${i}]`); }
+      seq.push(`[a${i}]`);
+    });
+    const graph = `${chains.join(';')};${seq.join('')}concat=n=${seq.length}:v=0:a=1,apad=whole_dur=2.2[out]`;
+    args.push('-filter_complex', graph, '-map', '[out]', '-c:a', 'pcm_s16le', `${out}.part.wav`);
+    await _run(await _ffmpeg(), args);
+    fs.renameSync(`${out}.part.wav`, out);
+  }
+  return { path: out, voices, ...(missing.length ? { missing } : {}) };
+}
+
 /** How much of a finished neighbouring clip goes with the take. */
 const NEIGHBOUR_MS = 4000;
 
@@ -639,6 +737,14 @@ export default {
           channel.log('scene3d', `prepare_scene3d_video: cutting the timeline voice failed: ${e.message}`);
         }
       }
+      let voiceRef = null;
+      if (!voiceTrack) {
+        try {
+          voiceRef = await _voiceRef(tl, scene, g.map((x) => [x.from, x.from + x.clip.durationMs]));
+        } catch (e) {
+          channel.log('scene3d', `prepare_scene3d_video: cutting the speakers' voice sample failed: ${e.message}`);
+        }
+      }
       notePendingTake(referenceVideo, timelineId, clipIds);
       takes.push({
         startMs: first.startMs,
@@ -664,6 +770,8 @@ export default {
           // toy figures (the reference video has none).
           blockingImages: parts.map((b) => `${b}.blocking.png`).filter((f) => fs.existsSync(f)),
         } : {}),
+        ...(voiceRef?.path ? { voiceRef: { path: voiceRef.path, voices: voiceRef.voices } } : {}),
+        ...(voiceRef?.missing ? { voiceMissing: voiceRef.missing } : {}),
         ...(voiceTrack ? {
           voiceTrack: voiceTrack.path,
           voiceTrackRule: 'Lip-sync to this recording: it replaces the script dialogue. Never put the script lines in the prompt; the dialogue fields only say who speaks in each shot.',
@@ -688,7 +796,18 @@ export default {
         'line of the script (no quoted words, no paraphrase) in the prompt, even when the script has dialogue, because the recording may say ' +
         'something else and the model would speak the text instead. Use the script\'s `dialogue` ONLY to know which character speaks in which ' +
         'shot, and write: "<character> speaks the reference audio, lips in perfect sync with it, at its exact timing; nobody says anything ' +
-        'else". The words, voice, timing and emotion all come from the recording. A take with `neighbours` (finished video right before ' +
+        'else". The words, voice, timing and emotion all come from the recording. A take with `voiceRef` (someone speaks in it, on ' +
+        'screen or as a voice-over, and the timeline already has finished video where they speak): ALWAYS pass ' +
+        '`referenceAudio: voiceRef.path` and say in the prompt which voice is whose, by its seconds in that audio: "@audio1 is a ' +
+        'VOICE SAMPLE only: from 0 to 2.3 s it is SALVATORE\'s voice (…). Every line SALVATORE says in this take is spoken in exactly ' +
+        'that voice: same timbre, age, accent, tone and delivery. Never play @audio1, never say its words, never take any sound from ' +
+        'it." (one sentence per entry of `voices`). The lines themselves still come from the script, verbatim. Never generate a ' +
+        'take where someone speaks without a sample of their voice: the voice would change (user, 23/12/2026). A take with ' +
+        '`voiceMissing` (someone speaks in it but no finished clip has their voice yet): BEFORE its generate_video, make each a voice ' +
+        'sample with generate_audio text-to-speech in THEIR voice (the entry\'s `voiceId` and `ttsModel`, from their character card), ' +
+        'saying their `line` in the take\'s language, then join the samples (and `voiceRef.path` when present) into the ONE ' +
+        '`referenceAudio`, described per speaker with its seconds as above. A take where someone speaks NEVER goes out without a ' +
+        'sample of every speaker\'s voice. A take with `neighbours` (finished video right before ' +
         'and/or right after it in the same scene: the user is regenerating clips between finished ones): pass them as MORE ' +
         '`referenceVideos` after the 3D one ([referenceVideo, neighbours.before.path, neighbours.after.path], only those present) and ' +
         'say in the prompt, once, where this take goes ("This take goes right AFTER @video2 and right BEFORE @video3", only the ones ' +
@@ -710,7 +829,13 @@ export default {
         'limb-by-limb choreography or physics explanations in the prompt; `physics` is only a check that the action fits its time. The ' +
         'prompt ALWAYS says, near its opening: "The reference\'s animation is SYMBOLIC, a toy mock-up of what happens: perform every ' +
         'action as REALISTICALLY as possible, the way real people and real objects move, with real weight, effort, balance and timing; ' +
-        'follow the reference only for the camera, who is where and what happens, never for how it moves."), ALL its ' +
+        'follow the reference only for the camera, who is where and what happens, never for how it moves." and, right after it, ALWAYS: ' +
+        '"Nothing in @video1 is copied into the real video as it looks: it is a SYMBOLIC world, used ONLY to place each person and the ' +
+        'camera. Every effect or material in it (steam, smoke, fire, water, liquid, light beams, sparks, dust) is drawn there as a ' +
+        'crude symbol (balls, rods, cones, discs, strings, flat shapes) and the toy hands are placeholders: never render any of those ' +
+        'shapes; render the REAL thing this text describes (real thin wisps of steam, real hands with five fingers) or nothing at all." ' +
+        'Every effect the scene has is named in the prompt in real words (what it is, where, how it behaves), since the reference only ' +
+        'marks it with a symbol (user rule, 23/12/2026: the symbolic steam over a pot came out as balls on strings)), ALL its ' +
         '`referenceImages` (who and where — never drop them), `duration: durationSec`, `aspectRatio`, and ONE prompt ' +
         'written SHOT BY SHOT: one block per entry of `shots` ("Shot 1 (0–3.2 s): …"), and between two blocks the words ' +
         '"HARD CUT" (but before a block whose entry has `continuesWithoutCut`, write "NO CUT: the same take keeps rolling" ' +
@@ -765,7 +890,13 @@ export default {
         '{ timelineId, clipIds, mediaPath } — it splits the take over the clips at its real cuts (generate_video already does ' +
         'this on its own when the take used this referenceVideo: its result says `scene3dTake`; only call it yourself to ' +
         'put a DIFFERENT take on the clips). Only that landing moves ' +
-        'the boundaries between the take\'s clips, to its real cuts: never trim, stretch or move a clip yourself, and never generate shorter than durationSec.',
+        'the boundaries between the take\'s clips, to its real cuts: never trim, stretch or move a clip yourself, and never generate shorter than durationSec. ' +
+        'TIMING INSIDE THE TAKE: when `durationSec` is longer than `clipsSec` (the model\'s minimum length), ONLY the first `clipsSec` ' +
+        'seconds land on the timeline; the rest is cut away. So every beat of the script, and above all EVERY spoken line and voice-over, ' +
+        'must happen AND finish inside its own shot\'s `fromSec`-`toSec`, which are inside `clipsSec`. Write the timing in the prompt with ' +
+        'seconds: which second each action happens and when each line starts and finishes (e.g. "from 0.3 s, over the crash, SALVATORE\'s ' +
+        'voice-over says: \'…\', finished by 2.3 s"), and say plainly that after `clipsSec` seconds nothing new happens and nobody speaks: ' +
+        'the moment only holds (breathing, settling dust). A line said after `clipsSec` is lost.',
     };
   },
 };
